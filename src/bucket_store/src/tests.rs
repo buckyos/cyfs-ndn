@@ -279,7 +279,8 @@ async fn kinds_and_data_policies() {
     amb.origin = origin.origin.clone();
     e.store.put(&related, &c, amb).await.unwrap();
     let ambient_pins = e.store.ndm().list_pins_by_owner(&related.pin_owner(), None, 10).await.unwrap();
-    assert_eq!(ambient_pins[0].scope, PinScope::Skeleton);
+    assert_eq!(ambient_pins[0].scope, PinScope::Lease);
+    assert_eq!(ambient_pins[0].expires_at, None);
     let doc_pins = e.store.ndm().list_pins_by_owner(&saved.pin_owner(), None, 10).await.unwrap();
     assert_eq!(doc_pins[0].scope, PinScope::Recursive);
 
@@ -671,6 +672,60 @@ async fn data_plane_put_get_range_head_304() {
     ));
     let err = crate::http::error_response(&BucketError::NoSuchKey("x".into()));
     assert_eq!(err.status(), 404);
+}
+
+#[tokio::test]
+async fn ambient_bindings_preserve_shared_file_chunks_across_reconcile_and_gc() {
+    let e = env().await;
+    let ndm = e.store.ndm();
+    let docs = user_bucket("feed", "alice", "published");
+    let ambient = user_bucket("feed", "bob", "following");
+    e.store.ensure_bucket(&docs, &decl("data", "documents", serde_json::json!({"versioning": false}))).unwrap();
+    e.store.ensure_bucket(&ambient, &decl("data", "ambient", serde_json::json!({}))).unwrap();
+    let alice = caller("alice", "feed", &[(&docs, RW)]);
+    let bob = caller("bob", "feed", &[(&ambient, RW)]);
+    let (file, root) = store_bytes(ndm, "image", b"picture", Some("image/jpeg")).await.unwrap();
+    let chunk = ObjId::new(&file.content).unwrap();
+    e.store.put(&docs, &alice, put("image", &root.to_string())).await.unwrap();
+    let mut req = put("preview", &root.to_string());
+    req.origin = Some(Origin {
+        author: "did:web:alice.example.com".into(),
+        source: "https://alice.example.com/home/alice".into(),
+        collected_at: 1,
+        proof: None,
+    });
+    e.store.put(&ambient, &bob, req).await.unwrap();
+    ndm.maintenance_round(false).await.unwrap();
+    assert_eq!(ndm.debug_dump_expand_state(&chunk).await.unwrap().incoming_refs_count, 1);
+
+    // Reconstruct a pre-upgrade ambient binding through the old pin API.
+    let owner = ambient.pin_owner();
+    ndm.pin(&root, &owner, PinScope::Skeleton, None).await.unwrap();
+    ndm.maintenance_round(false).await.unwrap();
+    assert_eq!(ndm.debug_dump_expand_state(&chunk).await.unwrap().incoming_refs_count, 0);
+
+    // An upload's 24-hour grace must not mask whether the bindings protect it.
+    let db = rusqlite::Connection::open(e._dir.path().join("store/named_store.db")).unwrap();
+    assert_eq!(db.execute(
+        "UPDATE chunk_items SET create_time=1, update_time=1, last_access_time=1 WHERE chunk_id=?1",
+        [chunk.to_string()],
+    ).unwrap(), 1);
+    assert_eq!(e.store.reconcile(false).await.unwrap().repinned, 1);
+    assert_eq!(e.store.reconcile(false).await.unwrap(), ReconcileReport::default());
+    let held = ndm.list_pins_by_owner(&owner, None, 10).await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!((held[0].scope, held[0].expires_at), (PinScope::Lease, None));
+    assert_eq!(ndm.maintenance_round(true).await.unwrap().gc.evicted_chunks, 0);
+    assert_eq!(ndm.debug_dump_expand_state(&chunk).await.unwrap().incoming_refs_count, 1);
+
+    // After the publisher releases its only binding, the subscriber keeps
+    // the descriptor and the formerly protected bytes become collectable.
+    e.store.delete(&docs, &alice, "image", None, None).await.unwrap();
+    assert_eq!(ndm.maintenance_round(true).await.unwrap().gc.evicted_chunks, 1);
+    let header = ndm.debug_dump_expand_state(&root).await.unwrap();
+    assert!(header.has_lease_pin && !header.children_expanded);
+    e.store.delete(&ambient, &bob, "preview", None, None).await.unwrap();
+    assert!(ndm.list_pins_by_owner(&owner, None, 10).await.unwrap().is_empty());
 }
 
 #[tokio::test]

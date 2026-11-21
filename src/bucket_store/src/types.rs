@@ -98,7 +98,9 @@ impl DataPolicy {
     pub fn pin_scope(&self) -> Option<PinScope> {
         match self {
             Self::Documents | Self::AppData | Self::Collected | Self::Temp => Some(PinScope::Recursive),
-            Self::Ambient => Some(PinScope::Skeleton),
+            // Hold the descriptor for the binding's lifetime. Another bucket may
+            // retain the same object recursively, including its content chunks.
+            Self::Ambient => Some(PinScope::Lease),
             Self::Cache => None,
         }
     }

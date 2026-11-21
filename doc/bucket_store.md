@@ -112,7 +112,7 @@ Binding 除定位字段外，还保存 `obj_type`、`size`、`content_type`、`m
 | `documents` | Recursive | user | 开，可关闭 | 禁对象 TTL 与默认 TTL；只接受历史版本过期规则 |
 | `collected` | Recursive | user | 开，可关闭 | 同 documents，且必须提供 origin |
 | `app_data` | Recursive | app | 关，可开启 | 可设对象 TTL，不能声明默认 TTL；接受三种生命周期规则 |
-| `ambient` | Skeleton | 无 | 关，不可开启 | 必须提供 origin；可设默认 TTL 和生命周期；桶字节配额为软限 |
+| `ambient` | Lease | 无 | 关，不可开启 | 必须提供 origin；可设默认 TTL 和生命周期；桶字节配额为软限 |
 | `temp` | Recursive | app | 关，不可开启 | 必须声明 1–30 天默认 TTL；对象到期不晚于写入时刻加 30 天；不接受生命周期规则 |
 | `cache` | 不 pin | 无 | 关，不可开启 | 可设默认 TTL 和生命周期；桶字节配额为软限 |
 
@@ -120,7 +120,7 @@ Binding 除定位字段外，还保存 `obj_type`、`size`、`content_type`、`m
 
 `origin` 包含 author、source、collected_at 和可选 proof。当前仅检查 author 是 DID，source 以 `https://`（跨 Zone 对象 URL，如 HomeStation 入口）、`cyfs://`、`obj://` 或 `did:` 开头，不验证 proof。ambient 允许内容子树不完整，但绑定时描述对象正文必须存在。
 
-Skeleton 的实际语义由底层 GC 决定：保护对象自身，并作为子项展开的硬屏障，不能把它解释为 Recursive 的弱化版本。参见 [named_store GC 方案](GC/named_store_gc.md)。
+ambient 的 Lease pin 保留描述对象，持续到该桶内最后一条绑定释放。其他桶对同一对象的 Recursive pin 仍保留完整子树。已有 ambient 绑定由桶的 reconcile 按相同 owner 将旧 Skeleton pin 更新为 Lease；named store 的维护轮次随后投递子对象的引用边。参见 [named_store GC 方案](GC/named_store_gc.md)。
 
 `ensure_bucket` 创建声明中的桶，或更新已有桶的 versioning、配额、默认 TTL 和生命周期等可变字段。kind / data_policy 发生变化时保留旧值并记录警告；scope 必须与 BucketId 匹配。移除声明通过 `mark_orphaned` 标记，不直接删除绑定。
 
