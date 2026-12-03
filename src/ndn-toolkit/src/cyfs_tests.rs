@@ -43,13 +43,27 @@ use ndn_lib::{
 // Shared fixtures
 // =====================================================================
 
-fn deterministic_bytes(len: usize) -> Vec<u8> {
+pub(crate) fn deterministic_bytes(len: usize) -> Vec<u8> {
     (0..len)
         .map(|i| ((i * 131 + (i >> 5) * 17 + 7) & 0xFF) as u8)
         .collect()
 }
 
-async fn create_test_store_mgr(base_dir: &Path) -> Arc<NamedDataMgr> {
+/// Bytes without repeats at any useful scale (xorshift), so every chunk of them is distinct.
+pub(crate) fn pseudo_random_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+pub(crate) async fn create_test_store_mgr(base_dir: &Path) -> Arc<NamedDataMgr> {
     let store = NamedLocalStore::get_named_store_by_path(base_dir.join("named_store"))
         .await
         .unwrap();
@@ -78,7 +92,7 @@ async fn create_test_store_mgr(base_dir: &Path) -> Arc<NamedDataMgr> {
     Arc::new(store_mgr)
 }
 
-fn mix256_from_bytes(bytes: &[u8]) -> ChunkId {
+pub(crate) fn mix256_from_bytes(bytes: &[u8]) -> ChunkId {
     ChunkHasher::new_with_hash_method(HashMethod::Sha256)
         .unwrap()
         .calc_mix_chunk_id_from_bytes(bytes)
@@ -113,12 +127,12 @@ fn decode_varint(buf: &[u8]) -> (u64, usize) {
 // =====================================================================
 
 #[derive(Clone)]
-struct InProcServerTransport {
+pub(crate) struct InProcServerTransport {
     server: Arc<NdnDirServer>,
 }
 
 impl InProcServerTransport {
-    fn new(server: Arc<NdnDirServer>) -> Self {
+    pub(crate) fn new(server: Arc<NdnDirServer>) -> Self {
         Self { server }
     }
 }
@@ -198,7 +212,7 @@ impl CyfsHttpTransport for InProcServerTransport {
     }
 }
 
-async fn make_server_client_pair(
+pub(crate) async fn make_server_client_pair(
     base_dir: &Path,
 ) -> (Arc<NdnDirServer>, CyfsNdnClient, Arc<NamedDataMgr>) {
     let store_mgr = create_test_store_mgr(&base_dir.join("store")).await;

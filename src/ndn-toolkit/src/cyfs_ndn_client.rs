@@ -21,6 +21,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio_util::io::StreamReader;
 
+pub use crate::cyfs_ndn_dir_pull::{
+    release_pulled_dir, DirPullOptions, DirPullProgress, DirPullProgressCallback, DirPullResult, PulledFile,
+};
+
 use ndn_lib::{
     apply_cyfs_req_headers, calculate_qcid_from_file_with_metadata, copy_chunk, cyfs_parse_url,
     get_cyfs_resp_headers, ndn_join_path, redact_url_query, try_build_named_object_by_json,
@@ -252,6 +256,14 @@ type TransportFuture<'a> =
 
 pub trait CyfsHttpTransport: Send + Sync {
     fn send(&self, request: CyfsTransportRequest) -> TransportFuture<'_>;
+
+    /// `send` with a timeout for this request only (connect to end of body) in place of the
+    /// transport's own. Transports without per-request timeouts keep theirs; callers that need
+    /// a bound also wrap the whole exchange.
+    fn send_with_timeout(&self, request: CyfsTransportRequest, timeout: std::time::Duration) -> TransportFuture<'_> {
+        let _ = timeout;
+        self.send(request)
+    }
 }
 
 #[derive(Clone)]
@@ -282,8 +294,21 @@ where
 
 impl CyfsHttpTransport for ReqwestCyfsTransport {
     fn send(&self, request: CyfsTransportRequest) -> TransportFuture<'_> {
+        self.send_request(request, None)
+    }
+
+    fn send_with_timeout(&self, request: CyfsTransportRequest, timeout: std::time::Duration) -> TransportFuture<'_> {
+        self.send_request(request, Some(timeout))
+    }
+}
+
+impl ReqwestCyfsTransport {
+    fn send_request(&self, request: CyfsTransportRequest, timeout: Option<std::time::Duration>) -> TransportFuture<'_> {
         Box::pin(async move {
             let mut req = self.client.request(request.method, request.url);
+            if let Some(timeout) = timeout {
+                req = req.timeout(timeout);
+            }
             for (name, value) in request.headers.iter() {
                 req = req.header(name, value);
             }
@@ -508,7 +533,15 @@ impl CyfsNdnClient {
             req_headers: CYFSHttpReqHeaders::default(),
             resp_raw: false,
             max_bytes: None,
+            timeout: None,
         }
+    }
+
+    /// The same client without the Zone session token: for sources outside the Zone.
+    pub(crate) fn without_credentials(&self) -> Self {
+        let mut client = self.clone();
+        client.session_token = None;
+        client
     }
 
     fn gen_obj_url(&self, obj_id: &ObjId) -> NdnResult<String> {
@@ -602,9 +635,16 @@ pub struct CyfsNdnRequestBuilder {
     req_headers: CYFSHttpReqHeaders,
     resp_raw: bool,
     max_bytes: Option<u64>,
+    timeout: Option<std::time::Duration>,
 }
 
 impl CyfsNdnRequestBuilder {
+    /// A timeout for this request (connect to end of body) in place of the client's.
+    pub fn timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
     pub fn obj_id(mut self, obj_id: ObjId) -> Self {
         self.known_obj_id = Some(obj_id);
         self
@@ -707,15 +747,15 @@ impl CyfsNdnRequestBuilder {
 
         apply_cyfs_req_headers(&self.req_headers, &mut headers)?;
 
-        let response = self
-            .client
-            .transport
-            .send(CyfsTransportRequest {
-                method: self.method.clone(),
-                url: resolved_url.transport_url.clone(),
-                headers,
-            })
-            .await?;
+        let transport_request = CyfsTransportRequest {
+            method: self.method.clone(),
+            url: resolved_url.transport_url.clone(),
+            headers,
+        };
+        let response = match self.timeout {
+            Some(timeout) => self.client.transport.send_with_timeout(transport_request, timeout).await?,
+            None => self.client.transport.send(transport_request).await?,
+        };
 
         let status = response.status;
         if !(status.is_success() || status == StatusCode::PARTIAL_CONTENT) {
@@ -2225,7 +2265,7 @@ fn clone_chunk_list(chunk_list: &ChunkList) -> NdnResult<ChunkList> {
     ChunkList::from_chunk_list(chunk_list.body.clone())
 }
 
-fn verify_chunk_bytes(chunk_id: &ChunkId, chunk_bytes: &[u8]) -> NdnResult<()> {
+pub(crate) fn verify_chunk_bytes(chunk_id: &ChunkId, chunk_bytes: &[u8]) -> NdnResult<()> {
     let hasher = ChunkHasher::new_with_hash_method(chunk_id.chunk_type.to_hash_method()?)?;
     let calc_chunk_id = if chunk_id.chunk_type.is_mix() {
         hasher.calc_mix_chunk_id_from_bytes(chunk_bytes)?

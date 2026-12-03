@@ -9,9 +9,15 @@
 //!   entries carry a sidecar `<name>.cyobj` record that binds the semantic
 //!   path to a `FileObject` / `DirObject` via an optional `PathObject` JWT.
 //! - **Auto-objectification**: the scanner walks `semantic_root`, produces
-//!   `<name>.cyobj` sidecars for newly added files, and pushes the chunk into
-//!   `NamedStoreMgr` either by local link (`LocalLink` mode) or by stream
-//!   upload (`InStore` mode, original file deleted after success).
+//!   `<name>.cyobj` sidecars for newly added files, and pushes their 32 MiB
+//!   `mix256` chunks (a chunk list above 32 MiB) into `NamedStoreMgr` either by
+//!   ranged local links (`LocalLink` mode) or by stream upload (`InStore` mode,
+//!   original file deleted after success).
+//! - **Directories** holding `dirobj.meta` become a PIKG `dir` form closure:
+//!   every `DirObject`, `FileObject` and chunk list of it is stored, so each is
+//!   served by id, and the root id depends only on names and content.
+//! - **Dropped objects**: any other `.cyobj` (a sidecar record, or a bare object
+//!   named `<name>.<obj type>.cyobj`) is stored, so it is served by id too.
 //!
 //! `NdnDirServer` implements the [`buckyos_http_server::HttpServer`] trait so
 //! it composes with the standard zone-gateway runner alongside the rest of the
@@ -38,10 +44,11 @@ use tokio::sync::mpsc;
 
 use named_store::{ChunkLocalInfo, NamedDataMgr};
 use ndn_lib::{
-    apply_cyfs_resp_headers, caculate_qcid_from_file, calculate_file_chunk_id,
-    calculate_qcid_from_file_with_metadata, named_obj_to_jwt, probe_local_file_media_meta,
-    try_build_named_object_by_json, CYFSHttpRespHeaders, ChunkId, ChunkReader, ChunkType, CyfsParent, DirObject, FileObject,
-    NdnError, NdnResult, ObjId, PathObject, OBJ_TYPE_CHUNK_LIST, OBJ_TYPE_DIR, OBJ_TYPE_FILE,
+    apply_cyfs_resp_headers, caculate_qcid_from_file, calculate_qcid_from_file_with_metadata,
+    named_obj_to_jwt, probe_local_file_media_meta, try_build_named_object_by_json,
+    CYFSHttpRespHeaders, ChunkHasher, ChunkId, ChunkList, ChunkReader, CyfsParent, DirObject,
+    FileObject, HashMethod, NdnError, NdnResult, ObjId, PathObject, SimpleMapItem,
+    CHUNK_DEFAULT_SIZE, OBJ_TYPE_CHUNK_LIST, OBJ_TYPE_DIR, OBJ_TYPE_FILE,
 };
 
 const INNER_PATH_DELIMITER: &str = "/@/";
@@ -51,6 +58,7 @@ const DIROBJ_META_FILE: &str = "dirobj.meta";
 const OBJECT_TEMPLATE_FILE: &str = "object.template";
 const DEFAULT_SCAN_INTERVAL: Duration = Duration::from_secs(60);
 const STREAM_BUF_SIZE: usize = 64 * 1024;
+const HASH_READ_PIECE: usize = 4 * 1024 * 1024;
 const CONTENT_TYPE_OCTET: &str = "application/octet-stream";
 const CONTENT_TYPE_CYFS_OBJECT: &str = "application/cyfs-object";
 
@@ -367,12 +375,12 @@ impl NdnDirServer {
         }
 
         if sidecar_path.is_file() {
-            let record = SidecarRecord::read_from(&sidecar_path)?;
+            let object = read_cyobj(&sidecar_path)?;
             return Ok(RootState::NamedObj {
-                obj_id: ObjId::new(&record.obj_id)?,
-                obj_type: record.obj_type.clone(),
-                obj_json: record.obj_json.clone(),
-                path_obj_jwt: record.path_obj_jwt.clone(),
+                obj_id: object.obj_id,
+                obj_type: object.obj_type,
+                obj_json: object.obj_json,
+                path_obj_jwt: object.path_obj_jwt,
                 fs_path: Some(fs_path),
             });
         }
@@ -833,10 +841,7 @@ impl NdnDirServer {
             if file_type.is_dir() {
                 let dirobj_meta = path.join(DIROBJ_META_FILE);
                 if dirobj_meta.is_file() {
-                    match self
-                        .objectify_directory(&path, template, template_signature)
-                        .await
-                    {
+                    match self.objectify_directory(&path).await {
                         Ok(true) => *processed += 1,
                         Ok(false) => {}
                         Err(e) => warn!(
@@ -854,6 +859,11 @@ impl NdnDirServer {
                     continue;
                 }
                 if name.ends_with(SIDECAR_SUFFIX) {
+                    match self.ingest_cyobj(&path).await {
+                        Ok(true) => *processed += 1,
+                        Ok(false) => {}
+                        Err(e) => warn!("ndn_dir_server: ingest {} failed: {}", path.display(), e),
+                    }
                     continue;
                 }
                 match self
@@ -979,9 +989,7 @@ impl NdnDirServer {
             size
         );
 
-        let (chunk_id, chunk_size) =
-            calculate_file_chunk_id(file_path.to_string_lossy().as_ref(), ChunkType::Mix256)
-                .await?;
+        let (chunks, chunk_size) = file_chunks(file_path).await?;
         if chunk_size != size {
             return Err(NdnError::InvalidData(format!(
                 "size drift on {}: stat {} vs read {}",
@@ -990,8 +998,9 @@ impl NdnDirServer {
                 chunk_size
             )));
         }
+        let content = self.store_file_content(&chunks).await?;
 
-        let mut file_obj = FileObject::new(file_name.clone(), chunk_size, chunk_id.to_string());
+        let mut file_obj = FileObject::new(file_name.clone(), chunk_size, content);
         file_obj.apply_media_meta(&probe_local_file_media_meta(file_path, &file_name, None).await);
         apply_template_to_file(&mut file_obj, template);
         let file_json = serde_json::to_value(&file_obj)
@@ -1002,8 +1011,7 @@ impl NdnDirServer {
         // Register the chunk with the store according to mode. We do this
         // before writing the sidecar so a crash leaves the store consistent
         // and the sidecar absent — the next scan pass will retry.
-        self.register_chunk_in_store(file_path, &chunk_id, chunk_size)
-            .await?;
+        self.register_file_chunks(file_path, &chunks).await?;
         self.config
             .store_mgr
             .put_object(&file_obj_id, &file_obj_str)
@@ -1038,17 +1046,12 @@ impl NdnDirServer {
         Ok(true)
     }
 
-    /// Objectify a directory marked with `dirobj.meta`. Recursively walks the
-    /// subtree, builds a single [`DirObject`] whose body inlines file objects
-    /// and references sub-directory objects by id, writes a `<dir>.cyobj`
-    /// sidecar at the parent level, and (in InStore mode) removes the source
-    /// directory.
-    async fn objectify_directory(
-        &self,
-        dir_path: &Path,
-        template: Option<&ObjectTemplate>,
-        template_signature: Option<&str>,
-    ) -> NdnResult<bool> {
+    /// Objectify a directory marked with `dirobj.meta` into the `dir` form of a PIKG sub package
+    /// (`doc/pikg/format.md` §2.1): every DirObject, FileObject and chunk list is stored and
+    /// children are referenced by id; no `meta`, every time 0, files above 32 MiB are chunk lists
+    /// of 32 MiB `mix256` chunks. The same files give the same `cydir` id anywhere. The root is
+    /// named after the directory, or after the marker's `"name"`.
+    async fn objectify_directory(&self, dir_path: &Path) -> NdnResult<bool> {
         let sidecar_path = append_extension(dir_path, SIDECAR_SUFFIX);
         let signature = compute_dir_signature(dir_path)?;
 
@@ -1056,7 +1059,6 @@ impl NdnDirServer {
             if let Ok(existing) = SidecarRecord::read_from(&sidecar_path) {
                 if existing.obj_type == OBJ_TYPE_DIR
                     && existing.source_qcid.as_deref() == Some(signature.as_str())
-                    && existing.source_template_qcid.as_deref() == template_signature
                 {
                     return Ok(false);
                 }
@@ -1065,15 +1067,11 @@ impl NdnDirServer {
 
         info!("ndn_dir_server: objectifying dir {}", dir_path.display());
 
-        let dir_obj = self.build_dir_object_tree(dir_path, template).await?;
-        let total_size = dir_obj.total_size;
-        let (dir_obj_id, dir_obj_str) = dir_obj.gen_obj_id()?;
-
-        // Ensure the DirObject itself is queryable via O-Link.
-        self.config
-            .store_mgr
-            .put_object(&dir_obj_id, &dir_obj_str)
-            .await?;
+        let root_name = dirobj_marker_name(dir_path)
+            .or_else(|| dir_path.file_name().and_then(|s| s.to_str()).map(str::to_string))
+            .unwrap_or_default();
+        let (dir_obj_id, dir_obj_str, total_size) =
+            self.build_dir_closure(dir_path, &root_name).await?;
 
         // Sidecar stores the canonical form so the JSON round-trips to the
         // same `dir_obj_id` and inner_path verification holds for R-Link.
@@ -1090,7 +1088,7 @@ impl NdnDirServer {
             source_qcid: Some(signature),
             source_mtime: None,
             source_size: Some(total_size),
-            source_template_qcid: template_signature.map(|s| s.to_string()),
+            source_template_qcid: None,
         };
         record.write_to(&sidecar_path)?;
 
@@ -1107,89 +1105,119 @@ impl NdnDirServer {
         Ok(true)
     }
 
-    /// Recursively materialize a [`DirObject`] for `dir_path`. Files are
-    /// inlined as FileObject JSON, sub-directories are built recursively and
-    /// referenced by ObjId (their DirObject is written into the store so the
-    /// reference resolves).
+    /// Store the closure of `dir_path` as a DirObject named `name`; returns its id, canonical
+    /// text and total size.
     #[async_recursion::async_recursion]
-    async fn build_dir_object_tree(
+    async fn build_dir_closure(
         &self,
         dir_path: &Path,
-        template: Option<&'async_recursion ObjectTemplate>,
-    ) -> NdnResult<DirObject> {
-        let name = dir_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_string());
-        let mut dir_obj = DirObject::new(name);
-
-        // Template defaults apply first so explicit `dirobj.meta` overrides win.
-        apply_template_to_dir(&mut dir_obj, template);
-        apply_dirobj_meta_overrides(&mut dir_obj, dir_path);
-
-        let read = std::fs::read_dir(dir_path).map_err(|e| {
-            NdnError::IoError(format!("read_dir {} failed: {}", dir_path.display(), e))
-        })?;
-        for entry in read {
-            let entry =
-                entry.map_err(|e| NdnError::IoError(format!("read_dir entry failed: {}", e)))?;
-            let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .map_err(|e| NdnError::IoError(format!("file_type failed: {}", e)))?;
-            let fname = match path.file_name().and_then(|s| s.to_str()) {
-                Some(n) => n.to_string(),
-                None => continue,
-            };
-            if fname == DIROBJ_META_FILE || fname == OBJECT_TEMPLATE_FILE {
+        name: &str,
+    ) -> NdnResult<(ObjId, String, u64)> {
+        let mut dir_obj = DirObject::new(Some(name.to_string()));
+        for entry in closure_entries(dir_path)? {
+            if entry.is_dir {
+                let (sub_id, _, sub_size) = self.build_dir_closure(&entry.path, &entry.name).await?;
+                dir_obj.add_directory(entry.name, sub_id, sub_size)?;
                 continue;
             }
-            if fname.ends_with(SIDECAR_SUFFIX) || fname.starts_with('.') {
-                continue;
-            }
-
-            if file_type.is_file() {
-                let (file_json, file_size) = self.build_inline_file_object(&path, template).await?;
-                dir_obj.add_file(fname, file_json, file_size)?;
-            } else if file_type.is_dir() {
-                let sub = self.build_dir_object_tree(&path, template).await?;
-                let sub_size = sub.total_size;
-                let (sub_id, sub_str) = sub.gen_obj_id()?;
-                self.config.store_mgr.put_object(&sub_id, &sub_str).await?;
-                dir_obj.add_directory(fname, sub_id, sub_size)?;
-            }
+            let (chunks, size) = file_chunks(&entry.path).await?;
+            let content = self.store_file_content(&chunks).await?;
+            self.register_file_chunks(&entry.path, &chunks).await?;
+            let file_json = serde_json::to_value(FileObject::new(entry.name.clone(), size, content))
+                .map_err(|e| NdnError::Internal(format!("serialize FileObject failed: {}", e)))?;
+            let (file_id, file_str) = try_build_named_object_by_json(OBJ_TYPE_FILE, &file_json)?;
+            self.config.store_mgr.put_object(&file_id, &file_str).await?;
+            dir_obj.file_size += size;
+            dir_obj.file_count += 1;
+            dir_obj.total_size += size;
+            dir_obj
+                .object_map
+                .insert(entry.name, SimpleMapItem::ObjId(file_id));
         }
-
-        Ok(dir_obj)
+        let (dir_id, dir_str) = dir_obj.gen_obj_id()?;
+        self.config.store_mgr.put_object(&dir_id, &dir_str).await?;
+        Ok((dir_id, dir_str, dir_obj.total_size))
     }
 
-    /// Build a FileObject for `file_path`, register its chunk in the store,
-    /// and return the inlinable JSON + size. Used when folding files into a
-    /// parent DirObject — no per-file sidecar is written on this path.
-    async fn build_inline_file_object(
-        &self,
-        file_path: &Path,
-        template: Option<&ObjectTemplate>,
-    ) -> NdnResult<(serde_json::Value, u64)> {
-        let file_name = file_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| NdnError::InvalidParam(format!("bad filename {}", file_path.display())))?
-            .to_string();
+    /// A FileObject `content` for these chunks: none, the chunk, or a stored chunk list.
+    async fn store_file_content(&self, chunks: &[ChunkId]) -> NdnResult<String> {
+        match chunks {
+            [] => Ok(String::new()),
+            [chunk] => Ok(chunk.to_string()),
+            _ => {
+                let (list_id, list_str) = ChunkList::from_chunk_list(chunks.to_vec())?.gen_obj_id();
+                self.config.store_mgr.put_object(&list_id, &list_str).await?;
+                Ok(list_id.to_string())
+            }
+        }
+    }
 
-        let (chunk_id, chunk_size) =
-            calculate_file_chunk_id(file_path.to_string_lossy().as_ref(), ChunkType::Mix256)
-                .await?;
-        self.register_chunk_in_store(file_path, &chunk_id, chunk_size)
+    /// Register each chunk of `file_path` (consecutive pieces) in the store: a Local Link to its
+    /// range, or its bytes in InStore mode.
+    async fn register_file_chunks(&self, file_path: &Path, chunks: &[ChunkId]) -> NdnResult<()> {
+        let mut link_source = None;
+        let mut offset = 0u64;
+        for chunk_id in chunks {
+            let length = chunk_id.get_length().ok_or_else(|| {
+                NdnError::InvalidId(format!("chunk {} has no length", chunk_id.to_string()))
+            })?;
+            let range = offset..offset + length;
+            offset += length;
+            if self.config.store_mgr.have_chunk(chunk_id).await {
+                continue;
+            }
+            match self.config.mode {
+                NdnDirServerMode::LocalLink => {
+                    if link_source.is_none() {
+                        link_source = Some(calculate_qcid_from_file_with_metadata(file_path).await?);
+                    }
+                    let (qcid, metadata) = link_source.as_ref().unwrap();
+                    let local_info = ChunkLocalInfo::new(
+                        file_path.to_string_lossy().to_string(),
+                        qcid.to_string(),
+                        metadata,
+                        Some(range),
+                    );
+                    self.config
+                        .store_mgr
+                        .add_chunk_by_link_to_local_file(chunk_id, length, &local_info)
+                        .await?;
+                }
+                NdnDirServerMode::InStore => {
+                    use tokio::io::AsyncSeekExt;
+                    let mut file = tokio::fs::File::open(file_path).await.map_err(|e| {
+                        NdnError::IoError(format!("open {} failed: {}", file_path.display(), e))
+                    })?;
+                    file.seek(std::io::SeekFrom::Start(range.start))
+                        .await
+                        .map_err(|e| NdnError::IoError(format!("seek {} failed: {}", file_path.display(), e)))?;
+                    let reader: ChunkReader = Box::pin(file.take(length));
+                    self.config
+                        .store_mgr
+                        .put_chunk_by_reader(chunk_id, length, reader)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Store a `.cyobj` record's object so it is reachable by id. Returns `true` when it was new.
+    async fn ingest_cyobj(&self, path: &Path) -> NdnResult<bool> {
+        let object = read_cyobj(path)?;
+        if self.config.store_mgr.is_object_exist(&object.obj_id).await? {
+            return Ok(false);
+        }
+        self.config
+            .store_mgr
+            .put_object(&object.obj_id, &object.canonical)
             .await?;
-
-        let media_meta = probe_local_file_media_meta(file_path, &file_name, None).await;
-        let mut file_obj = FileObject::new(file_name, chunk_size, chunk_id.to_string());
-        file_obj.apply_media_meta(&media_meta);
-        apply_template_to_file(&mut file_obj, template);
-        let file_json = serde_json::to_value(&file_obj)
-            .map_err(|e| NdnError::Internal(format!("serialize FileObject failed: {}", e)))?;
-        Ok((file_json, chunk_size))
+        info!(
+            "ndn_dir_server: stored {} from {}",
+            object.obj_id.to_string(),
+            path.display()
+        );
+        Ok(true)
     }
 
     fn mint_path_jwt(&self, source_path: &Path, target: &ObjId) -> NdnResult<Option<String>> {
@@ -1208,44 +1236,6 @@ impl NdnDirServer {
             key,
             self.config.signing_kid.clone(),
         )?))
-    }
-
-    async fn register_chunk_in_store(
-        &self,
-        file_path: &Path,
-        chunk_id: &ChunkId,
-        chunk_size: u64,
-    ) -> NdnResult<()> {
-        if self.config.store_mgr.have_chunk(chunk_id).await {
-            return Ok(());
-        }
-
-        match self.config.mode {
-            NdnDirServerMode::LocalLink => {
-                let (qcid, metadata) = calculate_qcid_from_file_with_metadata(file_path).await?;
-                let local_info = ChunkLocalInfo::new(
-                    file_path.to_string_lossy().to_string(),
-                    qcid.to_string(),
-                    &metadata,
-                    None,
-                );
-                self.config
-                    .store_mgr
-                    .add_chunk_by_link_to_local_file(chunk_id, chunk_size, &local_info)
-                    .await?;
-            }
-            NdnDirServerMode::InStore => {
-                let file = tokio::fs::File::open(file_path).await.map_err(|e| {
-                    NdnError::IoError(format!("open {} failed: {}", file_path.display(), e))
-                })?;
-                let reader: ChunkReader = Box::pin(file);
-                self.config
-                    .store_mgr
-                    .put_chunk_by_reader(chunk_id, chunk_size, reader)
-                    .await?;
-            }
-        }
-        Ok(())
     }
 
     fn semantic_path_for(&self, file_path: &Path) -> String {
@@ -1483,123 +1473,205 @@ fn apply_template_to_file(file_obj: &mut FileObject, template: Option<&ObjectTem
     }
 }
 
-fn apply_template_to_dir(dir_obj: &mut DirObject, template: Option<&ObjectTemplate>) {
-    if let Some(meta) = template_meta_for(template, OBJ_TYPE_DIR) {
-        for (k, v) in meta {
-            dir_obj.meta.entry(k.clone()).or_insert_with(|| v.clone());
-        }
-    }
+/// The `"name"` a directory's `dirobj.meta` marker gives its DirObject.
+fn dirobj_marker_name(dir_path: &Path) -> Option<String> {
+    let bytes = std::fs::read(dir_path.join(DIROBJ_META_FILE)).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
 }
 
-/// Merge values read from a directory's `dirobj.meta` into `dir_obj`. The file
-/// is treated as optional JSON with shape `{ "name": "...", "meta": {...} }`;
-/// unknown shape is logged and ignored rather than aborting objectification.
-fn apply_dirobj_meta_overrides(dir_obj: &mut DirObject, dir_path: &Path) {
-    let meta_path = dir_path.join(DIROBJ_META_FILE);
-    let bytes = match std::fs::read(&meta_path) {
-        Ok(b) if !b.is_empty() => b,
-        _ => return,
+/// The object a `.cyobj` file holds.
+struct CyobjObject {
+    obj_id: ObjId,
+    obj_type: String,
+    obj_json: serde_json::Value,
+    canonical: String,
+    path_obj_jwt: Option<String>,
+}
+
+/// Read a `.cyobj` file: either a [`SidecarRecord`] (`obj_type`, `obj_id`, `obj_json`, ...), whose
+/// `obj_id` must match its object, or the bare JSON of a named object whose type is the inner
+/// extension of the file name (`<name>.<obj type>.cyobj`, e.g. `qwen3.5-4b.pkg.cyobj`).
+fn read_cyobj(path: &Path) -> NdnResult<CyobjObject> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| NdnError::IoError(format!("read {} failed: {}", path.display(), e)))?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| NdnError::DecodeError(format!("parse {} failed: {}", path.display(), e)))?;
+    let is_record = value.get("obj_type").is_some_and(|v| v.is_string()) && value.get("obj_json").is_some();
+    let (obj_type, obj_json, declared_id, path_obj_jwt) = if is_record {
+        let record: SidecarRecord = serde_json::from_value(value)
+            .map_err(|e| NdnError::DecodeError(format!("parse {} failed: {}", path.display(), e)))?;
+        (record.obj_type, record.obj_json, Some(record.obj_id), record.path_obj_jwt)
+    } else {
+        let obj_type = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|name| name.strip_suffix(SIDECAR_SUFFIX))
+            .and_then(|stem| stem.rsplit_once('.'))
+            .map(|(_, obj_type)| obj_type.to_string())
+            .filter(|obj_type| !obj_type.is_empty())
+            .ok_or_else(|| {
+                NdnError::InvalidParam(format!(
+                    "{} holds a bare object: name it <name>.<obj type>.cyobj",
+                    path.display()
+                ))
+            })?;
+        (obj_type, value, None, None)
     };
-    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(
-                "ndn_dir_server: parse {} failed: {}",
-                meta_path.display(),
-                e
-            );
-            return;
-        }
+    let (obj_id, canonical) = if obj_type == OBJ_TYPE_CHUNK_LIST {
+        ChunkList::from_json_value(obj_json.clone())?.gen_obj_id()
+    } else {
+        try_build_named_object_by_json(&obj_type, &obj_json)?
     };
-    let Some(obj) = value.as_object() else { return };
-    if let Some(n) = obj.get("name").and_then(|v| v.as_str()) {
-        dir_obj.content_obj.name = n.to_string();
-    }
-    if let Some(m) = obj.get("meta").and_then(|v| v.as_object()) {
-        for (k, v) in m {
-            dir_obj.meta.insert(k.clone(), v.clone());
+    if let Some(declared) = declared_id {
+        if ObjId::new(&declared)? != obj_id {
+            return Err(NdnError::InvalidData(format!(
+                "{} says {} but its object is {}",
+                path.display(),
+                declared,
+                obj_id.to_string()
+            )));
         }
     }
+    Ok(CyobjObject {
+        obj_id,
+        obj_type,
+        obj_json,
+        canonical,
+        path_obj_jwt,
+    })
+}
+
+/// The id of the object a `.cyobj` file publishes (see the scanner: such files outside
+/// objectified directories are stored so the object is reachable by id).
+pub fn cyobj_object_id(path: &Path) -> NdnResult<ObjId> {
+    Ok(read_cyobj(path)?.obj_id)
+}
+
+/// The `mix256` ids of a file's consecutive 32 MiB pieces (none for an empty file) and its size.
+async fn file_chunks(path: &Path) -> NdnResult<(Vec<ChunkId>, u64)> {
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| NdnError::IoError(format!("open {} failed: {}", path.display(), e)))?;
+    let mut piece = vec![0u8; HASH_READ_PIECE];
+    let mut chunks = Vec::new();
+    let mut size = 0u64;
+    loop {
+        let mut hasher = ChunkHasher::new_with_hash_method(HashMethod::Sha256)?;
+        let mut length = 0u64;
+        while length < CHUNK_DEFAULT_SIZE {
+            let want = (CHUNK_DEFAULT_SIZE - length).min(piece.len() as u64) as usize;
+            let read = file
+                .read(&mut piece[..want])
+                .await
+                .map_err(|e| NdnError::IoError(format!("read {} failed: {}", path.display(), e)))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update_from_bytes(&piece[..read]);
+            length += read as u64;
+        }
+        if length == 0 {
+            break;
+        }
+        chunks.push(hasher.finalize_mix_chunk_id()?);
+        size += length;
+        if length < CHUNK_DEFAULT_SIZE {
+            break;
+        }
+    }
+    Ok((chunks, size))
+}
+
+struct ClosureEntry {
+    name: String,
+    path: PathBuf,
+    is_dir: bool,
+}
+
+/// The entries an objectified directory holds, by name. Hidden entries, `.cyobj` records, the
+/// `dirobj.meta` marker and `object.template` are not content; a symlink counts when it points
+/// at a file; other special files are left out.
+fn closure_entries(dir: &Path) -> NdnResult<Vec<ClosureEntry>> {
+    let read = std::fs::read_dir(dir)
+        .map_err(|e| NdnError::IoError(format!("read_dir {} failed: {}", dir.display(), e)))?;
+    let mut entries = Vec::new();
+    for entry in read {
+        let entry = entry.map_err(|e| NdnError::IoError(format!("read_dir entry failed: {}", e)))?;
+        let path = entry.path();
+        let name = entry.file_name().into_string().map_err(|_| {
+            NdnError::InvalidParam(format!("{} has a name that is not UTF-8", path.display()))
+        })?;
+        if name.starts_with('.')
+            || name.ends_with(SIDECAR_SUFFIX)
+            || name == DIROBJ_META_FILE
+            || name == OBJECT_TEMPLATE_FILE
+        {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|e| NdnError::IoError(format!("file_type failed: {}", e)))?;
+        let is_dir = if file_type.is_dir() {
+            true
+        } else if file_type.is_file()
+            || (file_type.is_symlink() && std::fs::metadata(&path).is_ok_and(|m| m.is_file()))
+        {
+            false
+        } else {
+            continue;
+        };
+        if name.contains('\\') {
+            return Err(NdnError::InvalidParam(format!(
+                "{} has a backslash in its name",
+                path.display()
+            )));
+        }
+        entries.push(ClosureEntry { name, path, is_dir });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
 }
 
 /// Produce a stable, cheap signature of a directory subtree for sidecar
 /// freshness checks. Not cryptographic — only compared against sidecars we
-/// wrote ourselves, so a non-cryptographic hash of (relative path, size,
-/// mtime) tuples plus any `dirobj.meta` contents is sufficient.
+/// wrote ourselves, so a non-cryptographic hash of the closure's entries
+/// (relative path, size, mtime in ns) plus the root `dirobj.meta` is sufficient.
 fn compute_dir_signature(dir_path: &Path) -> NdnResult<String> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
-    let mut entries: Vec<(String, u64, u64)> = Vec::new();
-    let mut meta_bytes: Vec<u8> = Vec::new();
-    collect_dir_signature_entries(dir_path, dir_path, &mut entries, &mut meta_bytes).map_err(
-        |e| {
-            NdnError::IoError(format!(
-                "signature scan {} failed: {}",
-                dir_path.display(),
-                e
-            ))
-        },
-    )?;
-    entries.sort();
-
     let mut hasher = DefaultHasher::new();
-    for (rel, size, mtime) in &entries {
-        rel.hash(&mut hasher);
-        size.hash(&mut hasher);
-        mtime.hash(&mut hasher);
-    }
-    meta_bytes.hash(&mut hasher);
-    Ok(format!("dirsig:{:016x}", hasher.finish()))
+    hash_closure_entries(dir_path, "", &mut hasher)?;
+    std::fs::read(dir_path.join(DIROBJ_META_FILE))
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    Ok(format!("dirsig2:{:016x}", hasher.finish()))
 }
 
-fn collect_dir_signature_entries(
-    root: &Path,
+fn hash_closure_entries(
     dir: &Path,
-    out: &mut Vec<(String, u64, u64)>,
-    meta_bytes: &mut Vec<u8>,
-) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
-        if name.ends_with(SIDECAR_SUFFIX) {
-            // Sidecars are outputs of objectification, not inputs — exclude
-            // them so rewriting one doesn't look like a source change.
-            continue;
-        }
-        if file_type.is_dir() {
-            collect_dir_signature_entries(root, &path, out, meta_bytes)?;
-        } else if file_type.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let meta = entry.metadata()?;
-            let size = meta.len();
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if name == DIROBJ_META_FILE || name == OBJECT_TEMPLATE_FILE {
-                // Fold meta/template contents into the signature so editing
-                // them forces a rebuild even when file stats are unchanged.
-                if let Ok(bytes) = std::fs::read(&path) {
-                    meta_bytes.extend_from_slice(rel.as_bytes());
-                    meta_bytes.push(0);
-                    meta_bytes.extend_from_slice(&bytes);
-                    meta_bytes.push(0);
-                }
-                continue;
-            }
-            out.push((rel, size, mtime));
+    rel_prefix: &str,
+    hasher: &mut std::collections::hash_map::DefaultHasher,
+) -> NdnResult<()> {
+    use std::hash::Hash;
+
+    for entry in closure_entries(dir)? {
+        let rel = format!("{}/{}", rel_prefix, entry.name);
+        rel.hash(hasher);
+        entry.is_dir.hash(hasher);
+        if entry.is_dir {
+            hash_closure_entries(&entry.path, &rel, hasher)?;
+        } else {
+            let meta = std::fs::metadata(&entry.path).map_err(|e| {
+                NdnError::IoError(format!("stat {} failed: {}", entry.path.display(), e))
+            })?;
+            meta.len().hash(hasher);
+            ChunkLocalInfo::modified_time_ns(&meta).hash(hasher);
         }
     }
     Ok(())
