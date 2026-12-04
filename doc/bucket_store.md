@@ -4,7 +4,7 @@
 >
 > 实现：[src/bucket_store](../src/bucket_store/)
 >
-> 上游设计：[BuckyOS 应用对象桶（Bucket）设计](../../buckyos/doc/arch/应用对象桶%20Bucket%20设计.md)
+> 上游设计：[BuckyOS 应用对象桶（Bucket）设计](../../buckyos/design/arch/应用对象桶%20Bucket%20设计.md)
 >
 > 本文以当前源码为准，说明库的模型、事务边界、主要流程和接入方式；上游文档中的产品规划不等于本库已经提供的能力。
 
@@ -458,4 +458,4 @@ cargo test --manifest-path src/Cargo.toml -p bucket_store --lib -- --test-thread
 - [named_store GC 方案](GC/named_store_gc.md)：pin、Skeleton、引用级联与物理回收边界。
 - [NDM 协议总览](NDM%20Protocol/overview.md)：Zone 上传、进程代理与底层 store 数据面。
 - [CYFS 标准对象](CYFS%20Protocol/CYFS%20标准对象.md)：FileObject、DirObject、ChunkList 和对象引用。
-- [上游 Bucket 设计](../../buckyos/doc/arch/应用对象桶%20Bucket%20设计.md)：应用声明、产品策略、整体实施状态。
+- [上游 Bucket 设计](../../buckyos/design/arch/应用对象桶%20Bucket%20设计.md)：应用声明、产品策略、整体实施状态。
