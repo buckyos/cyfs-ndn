@@ -534,6 +534,20 @@ Live 结果统一返回 `LiveRef`，无论 locator 来自 DFS、View URI 还是 
 路径/URI 只负责首次得到 Ref。后续 `stat`、`list`、watch、Meta、绑定等操作必须传 Ref；
 客户端不得把 path 持久化为资源身份。
 
+#### 压缩包成员的地址（实现扩展，buckyos nfs_server）
+
+ZIP 文件的成员是只读的 Node 树，两种地址共用 `archive` 分支（其他分支名如 `content` 保留给 FileObject 语义）：
+
+| 来源 | 地址 | 引用性质 |
+|---|---|---|
+| 对象（聊天附件等） | `ObjRef{ obj_id: <FileObject>, inner_path: "/archive" \| "/archive/<成员路径>" }` | 固定：对象不变 |
+| 路径（Zone 中的文件） | `cyfs:///<外层文件路径>/@/archive/<成员路径>`；只有紧跟一个普通文件的 `@` 段才进入压缩包 | live：外层变化后成员的 LiveRef 返回 `STALE` |
+
+`inner_path` 规范形式不带尾斜线，每段都是合法名字。对象 Ref 的其他 `inner_path` 与非 FileObject 返回 `UNSUPPORTED`；
+`<文件>/@`、`<文件>/@/<其他分支>` 返回 `NOT_FOUND`；进入包内的 zip 返回 `UNSUPPORTED{reason:"nested_archive"}`。
+cyfs-ndn 自身的 `/ndn/<obj_id>/@/archive/...` 直读尚未实现，成员只经 NFSP 读取。压缩包根的 `stat` 在 `attrs.archive`
+里报告条目数、不可寻址条目数、加密条目数和文件名编码；加密成员要先用 `archive.unlock {at, args.password}` 解锁。
+
 **【待决策】** Ops_v3 §2.2 记录了一处不对称：读路径（open_reader）不跟随 symlink，写路径跟随。
 NFSP 必须定死：**默认跟随（`sym_limit=40`），`follow_symlink:false` 为显式变体**，各入口统一。
 
@@ -1082,6 +1096,9 @@ ObjectId → 逻辑路径的反查。** 对象平面的任何组件都不得维�
 | `POLICY_DENIED` | 403 | 被策略维度拒绝（如 `ai.process`） | 附 `dim` + `inherited_from`，用于可解释提示 |
 | `UNSUPPORTED_EXT` | 400 | 未知 critical 扩展 | 降级 |
 | `QUOTA_EXCEEDED` | 507 | 配额不足 | 提示 |
+| `PASSWORD_REQUIRED` | 403 | 压缩包成员已加密，调用者尚无验证过的密码（实现扩展） | 弹出密码输入，`archive.unlock` 后重试 |
+| `PASSWORD_INVALID` | 403 | 提交的压缩包密码未通过校验（实现扩展） | 提示密码错误 |
+| `ARCHIVE_CORRUPT` | 422 | 压缩包结构或成员数据损坏；分不清密码错还是数据坏时附 `reason:"decrypt_or_integrity"`（实现扩展） | 显示损坏，保留下载原文件 |
 
 区分 `PERMISSION_DENIED` 与 `POLICY_DENIED` 是产品要求：前者是"你不能看"，
 后者是"你能看，但这个目录被设置为不进 AI 管线"。UI 表达完全不同。
