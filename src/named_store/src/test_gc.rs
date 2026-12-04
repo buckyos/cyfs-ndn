@@ -1622,3 +1622,37 @@ fn test_recursive_pin_on_msg_object_protects_its_attachment() {
     assert_expand(&db, &file, 0, false, ItemState::Present);
     assert_eq!(chunk_candidates(&db, 0), vec![chunk.to_string()]);
 }
+
+#[test]
+fn test_recursive_pin_on_feed_object_protects_the_wrapped_record_and_its_images() {
+    let db = test_db();
+    let chunk = completed_chunk(&db, "product-photo", 2048, 3 * 86400);
+    let image = file_id("product-photo");
+    db.set_object(&image, "cyfile", &make_file_json(&chunk.to_obj_id())).unwrap();
+    let product = serde_json::json!({
+        "site": "shop.example.com", "url": "https://shop.example.com/p/1", "name": "Trail Jacket",
+        "images": [image.to_string()]
+    });
+    let (product_id, product_str) =
+        ndn_lib::try_build_named_object_by_json(ndn_lib::OBJ_TYPE_PRODUCT, &product).unwrap();
+    db.set_object(&product_id, ndn_lib::OBJ_TYPE_PRODUCT, &product_str).unwrap();
+    let feed = serde_json::json!({
+        "kind": "post", "publisher": "did:bns:alice", "iat": 1,
+        "content": { "type": "product", "title": "Trail Jacket" }, "wraps": product_id.to_string(),
+        "source": { "kind": "web", "original_url": "https://shop.example.com/p/1", "captured_at_ms": 1000, "section": "page" },
+        "act": "added"
+    });
+    let (feed_obj, feed_id) = ndn_lib::FeedObject::from_json_value_checked(feed.clone()).unwrap();
+    let (_, feed_str) = ndn_lib::NamedObject::gen_obj_id(&feed_obj);
+    db.set_object(&feed_id, ndn_lib::OBJ_TYPE_FEED, &feed_str).unwrap();
+
+    db.pin(&feed_id, "bucket:x/spider", PinScope::Recursive, None).unwrap();
+    drain_outbox(&db);
+    assert_expand(&db, &image, 1, true, ItemState::Present);
+    assert!(chunk_candidates(&db, 0).is_empty());
+
+    db.unpin(&feed_id, "bucket:x/spider").unwrap();
+    drain_outbox(&db);
+    assert_expand(&db, &image, 0, false, ItemState::Present);
+    assert_eq!(chunk_candidates(&db, 0), vec![chunk.to_string()]);
+}

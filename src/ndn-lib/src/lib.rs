@@ -8,13 +8,20 @@ mod cyfs_http;
 mod cyfs_dispatch;
 pub use cyfs_dispatch::*;
 mod dirobj;
+mod eventobj;
+mod feedobj;
 mod fileobj;
 mod hash;
+mod mailobj;
 mod media_meta;
 mod msgobj;
 mod ndn_hint;
 mod object;
+mod prodobj;
+mod record_common;
 mod relation_obj;
+#[cfg(test)]
+mod record_tests;
 mod simple_object_map;
 
 //mod example;
@@ -25,12 +32,17 @@ pub use chunk::*;
 pub use content_safety::*;
 pub use cyfs_http::*;
 pub use dirobj::*;
+pub use eventobj::*;
+pub use feedobj::*;
 pub use fileobj::*;
 pub use hash::*;
+pub use mailobj::*;
 pub use media_meta::*;
 pub use msgobj::*;
 pub use ndn_hint::*;
 pub use object::*;
+pub use prodobj::*;
+pub use record_common::{Money, Party, Place, Recipient, PARTY_RSVP, RECORD_MAX_IMAGES, RECORD_MAX_OBJECT_BYTES, RECORD_MAX_SAFE_INTEGER};
 pub use relation_obj::*;
 use reqwest::StatusCode;
 pub use simple_object_map::*;
@@ -353,6 +365,29 @@ pub enum KnownStandardObject {
     File(FileObject, String),
     ChunkList(ChunkList, String),
     Msg(MsgObject, String),
+    Feed(FeedObject, String),
+    Product(ProductObject, String),
+    Order(OrderObject, String),
+    Event(EventObject, String),
+    Mail(MailObject, String),
+}
+
+/// Claims of a named object stored as JSON or as a JWT.
+fn obj_data_claims(obj_type: &str, obj_data: &str) -> NdnResult<serde_json::Value> {
+    if obj_data.trim_start().starts_with('{') {
+        serde_json::from_str(obj_data).map_err(|e| {
+            NdnError::InvalidParam(format!("parse {obj_type} object from json failed: {e}"))
+        })
+    } else {
+        name_lib::decode_jwt_claim_without_verify(obj_data).map_err(|e| {
+            NdnError::InvalidParam(format!("parse {obj_type} object from jwt failed: {e}"))
+        })
+    }
+}
+
+fn parse_known<T: serde::de::DeserializeOwned>(obj_type: &str, obj_data: &str) -> NdnResult<T> {
+    serde_json::from_value(obj_data_claims(obj_type, obj_data)?)
+        .map_err(|e| NdnError::InvalidParam(format!("parse {obj_type} object failed: {e}")))
 }
 
 impl KnownStandardObject {
@@ -401,6 +436,11 @@ impl KnownStandardObject {
                 })?;
                 return Ok(KnownStandardObject::Msg(msg, obj_data.to_string()));
             }
+            OBJ_TYPE_FEED => Ok(KnownStandardObject::Feed(parse_known(obj_type, obj_data)?, obj_data.to_string())),
+            OBJ_TYPE_PRODUCT => Ok(KnownStandardObject::Product(parse_known(obj_type, obj_data)?, obj_data.to_string())),
+            OBJ_TYPE_ORDER => Ok(KnownStandardObject::Order(parse_known(obj_type, obj_data)?, obj_data.to_string())),
+            OBJ_TYPE_EVENT => Ok(KnownStandardObject::Event(parse_known(obj_type, obj_data)?, obj_data.to_string())),
+            OBJ_TYPE_MAIL => Ok(KnownStandardObject::Mail(parse_known(obj_type, obj_data)?, obj_data.to_string())),
             _ => {
                 return Err(NdnError::InvalidParam(format!(
                     "Unknown object type: {}",
@@ -449,6 +489,13 @@ impl KnownStandardObject {
                     })
                     .collect());
             }
+            // An announcement keeps what it wraps, its cover and media; `base_on`
+            // and `references` point at other announcements.
+            KnownStandardObject::Feed(feed, _) => Ok(feed.child_objs().into_iter().map(|id| (id, None)).collect()),
+            KnownStandardObject::Product(obj, _) => Ok(obj.child_objs().into_iter().map(|id| (id, None)).collect()),
+            KnownStandardObject::Order(obj, _) => Ok(obj.child_objs().into_iter().map(|id| (id, None)).collect()),
+            KnownStandardObject::Event(obj, _) => Ok(obj.child_objs().into_iter().map(|id| (id, None)).collect()),
+            KnownStandardObject::Mail(obj, _) => Ok(obj.child_objs().into_iter().map(|id| (id, None)).collect()),
         }
     }
 }

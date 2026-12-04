@@ -25,6 +25,11 @@
 | `cyrel` | `RelationObject` | 已实现 |
 | `cymsg` | `MsgObject` | 已实现 |
 | `cyrece` | `ReceiptObj` | 已实现 |
+| `cyfeed` | `FeedObject` | 已实现，v1 冻结（§18） |
+| `cyprod` | `ProductObject` | 已实现（§20） |
+| `cyorder` | `OrderObject` | 已实现（§21） |
+| `cyevent` | `EventObject` | 已实现（§22） |
+| `cymail` | `MailObject` | 已实现（§23） |
 | `pkg` | `PackageMeta` | 已实现，位于 `package-lib` |
 | `cymap` | `SimpleObjectMap` | 已实现，主要作为容器组件使用 |
 | `cylist` | simple object list | 仅保留类型常量，当前没有独立结构实现 |
@@ -946,7 +951,310 @@ pub struct ReceiptObj {
 
 注意：当前实现的 ObjType 是 `cyrece`。旧文档中的 `cymsgr`/`MsgReceiptObj` 不是当前代码里的命名。
 
-## 18. PackageMeta（ObjType: `pkg`）
+## 18. FeedObject（ObjType: `cyfeed`）
+
+实现：`src/ndn-lib/src/feedobj.rs`
+
+> **v1，冻结（2026-12-04）**：字段的集合、每个字段的含义和写法不再改。以后要表达新的东西，加一种名词对象（§19–§23 的做法），或者用 flatten 的 `meta`；真要改字段是 breaking change，要在本节开头写版本说明，做法同 MsgObject v2（§16）。对象里不加版本号。
+
+FeedObject 和 MsgObject 一样是信封。它承载的只是一个宣告：**“观察到某个东西发生了某件事”**。字段都是这个宣告的组成部分：
+
+| 宣告里的 | 字段 |
+| --- | --- |
+| 谁宣告（谁观察到的） | `publisher`；签名时 JWT 的 `kid` |
+| 什么时候 | `iat`（宣告的时间）、`source.captured_at_ms`（看到的时间） |
+| 在哪里看到 | `source`（含 `section`）、`link` |
+| 关于哪个东西 | `wraps`（名词的这一版）、`references`（评论、引用的目标）、`base_on`（关于同一件事的上一条宣告） |
+| 发生了什么 | `kind`、`comment_type`、`act` |
+| 给人看的说明和归类 | `content`、`tags`、`mentions`、`publication_category` |
+| 以后去哪里查这条宣告的现状 | `entry` |
+
+由此得出一条规则，管以后所有改动：东西本身的事实进名词，信封只说谁、在何时何处、看到了关于什么的什么事。要往信封上加东西，先问它是不是这个宣告的一部分；不是就进名词，或者另立一种名词。`meta` 是给将来留的保险，不是常用的扩展口：来源特有的东西放在名词自己的 `meta` 里，不放在信封上。
+
+```rust
+pub struct FeedObject {
+    pub kind: FeedKind,                         // post | comment，封闭
+    pub comment_type: Option<FeedCommentType>,  // text | like | dislike | bookmark | repost | quote，封闭
+    pub publisher: String,                      // DID
+    pub iat: u64,                               // Unix 秒（JWT 注册声明）
+    pub nonce: Option<String>,
+    pub entry: Option<String>,                  // 可变入口：DID，或 https:// / cyfs:// 网址
+    pub content: Option<FeedContent>,
+    pub wraps: Option<String>,                  // ObjId
+    pub references: Vec<FeedReference>,         // [{ relation, object_id }]，relation 开放
+    pub tags: Vec<String>,
+    pub source: Option<FeedSource>,
+    pub act: Option<FeedAct>,                   // added | changed | removed，封闭
+    pub link: Option<String>,                   // http(s)：这个东西自己的网址
+    pub publication_category: Option<String>,   // 开放，已知 work / product
+    pub base_on: Option<String>,                // ObjId：同一条链的上一条宣告
+    pub mentions: Option<FeedMentions>,         // { dids }
+    pub meta: BTreeMap<String, serde_json::Value>, // flatten
+}
+
+pub struct FeedContent {
+    pub content_type: FeedContentType,          // JSON 名 type，开放
+    pub text: Option<String>,
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub cover: Option<String>,                  // ObjId
+    pub media: Vec<FeedMediaPart>,              // [{ object, alt? }]，≤ 9
+    pub user_status: Option<FeedUserStatus>,    // { preset?, text? }
+}
+
+pub struct FeedSource {
+    pub kind: String,                           // 开放：web、rss、platform……
+    pub original_url: String,                   // http(s)
+    pub original_author: Option<String>,
+    pub name: Option<String>,                   // 来源的显示名，≤ 120 字
+    pub captured_at_ms: u64,
+    pub section: Option<String>,                // 开放，只和 act 一起出现
+}
+```
+
+### 18.1 值域：封闭和开放
+
+- **封闭**：`kind`、`comment_type`、`act`。校验规则依赖它们的值，不认识的值拒绝。
+- **开放**：`content.type`、`source.kind`、`source.section`、`references[].relation`、`publication_category`。它们是标签：不认识的值原样保留、照常收下，显示时用 `content` 的标题、摘要、封面；认识的值才有对应的校验。加一种名词，只是给这几个值域多一个值，老的接收方照样收、照样显示。同 MsgObject 不认识的 `rel`（§16.3）。
+- **不认识的顶层字段进 `meta`、原样保留**：老的接收方收下带新字段的对象，再序列化出来 ObjId 不变，转发出去仍是同一个对象。嵌套结构里不认识的字段不保留，这样的对象不是 canonical 的，会被拒绝。
+
+已知的 `content.type`：`files`、`text`、`image`、`video`、`audio`、`article`、`link`、`product`、`order`、`event`、`email`。`product` 两用：不包裹对象的是卖家自己发的商品卡片，`wraps` 一个 `cyprod` 的是抓到的商品。
+
+已知的 `source.section`（Agent 浏览器的抓取用，见 buckyos `notepads/agent-browser-capture-objects-todo.md` §3.2）：`page`、`search`、`cart`、`wishlist`、`orders`、`calendar`、`listing`、`inbox`、`sent`。
+
+### 18.2 `act`：发生了什么
+
+`act` 只有三个值，都靠机械比较得出，不靠模型判断。“同一个东西”指名词的身份键相同（§20–§23 各自写明）。
+
+| `act` | 含义 | `wraps` | `base_on` |
+| --- | --- | --- | --- |
+| `added` | 第一次在这一处看到这个东西，或者 `removed` 之后又出现 | 当前版本 | 第一次没有；再出现时指上一条 |
+| `changed` | 同一个东西，名词的 ObjId 和上一次不同 | 新版本 | 上一条 |
+| `removed` | 这一处完整列出时没有它，或者来源明说没有了 | 最后看到的版本 | 上一条 |
+
+领域里的动词由 `act` 和 `source.section` 合起来表达（加进购物车 = `added` + `cart`，下单 = `added` + `orders`，改期 = `changed` + `calendar`），不另起一套。东西没变就不产生新的 FeedObject。没有 `source` 的原生发表（动态、评论）不带 `act`。
+
+### 18.3 字段规则
+
+| 字段 | 规则 |
+| --- | --- |
+| `kind` | `post` 没有 `comment_type`，`comment` 必须有 |
+| `publisher` | 以 `did:` 开头 |
+| `iat` | Unix 秒：它是 JWT 的注册声明名，RFC 7519 规定是秒。对象里别的时刻都用 `*_ms` |
+| `entry` | DID（`did:<method>:<id>`），或带主机名的 `https://` / `cyfs://` 网址。路径布局和命名空间由托管它的一方（例如 HomeStation）检查，信封不绑死 |
+| `wraps`、`base_on`、`references[].object_id`、`content.cover`、`content.media[].object` | ObjId（`type:hex` 或 base32），不能是网址 |
+| `content` | `text`、`title`、`summary` 合计 ≤ 8000 字（Unicode 标量值），更长的正文存成文件再包裹；`media` ≤ 9；`user_status` 有 `preset` 或非空的 `text`，`text` ≤ 40 字，`preset` ≤ 64 字 |
+| `tags` | 话题 ≤ 16、`person:<名字>` ≤ 16、`place:<地点>` ≤ 4，每个 1–64 字 |
+| `mentions.dids` | 互不相同的 DID，≤ 20；为空时整个 `mentions` 省略 |
+| `link`、`source.original_url` | http(s) 网址 |
+| `source.kind`、`source.section`、`references[].relation`、`publication_category` | 不能是空字符串 |
+| `meta` | 键不能和上面的字段重名；不许浮点数 |
+
+整个对象 ≤ 64 KiB（JSON 字节数），任何位置都不许浮点数。上限常量随对象一起定义在 `feedobj.rs`（`FEED_MAX_*`）。
+
+### 18.4 校验
+
+`FeedObject::validate()` 检查 §18.3 的规则，并且：
+
+- 有 `act` 就必须有 `source` 和 `wraps`；`changed`、`removed` 必须有 `base_on`。`source.section` 只能和 `act` 一起出现。
+- `content.type` 是已知值时，`wraps` 的 ObjType 要对应：`product` ↔ `cyprod` 或不包裹（卖家卡片），`order` ↔ `cyorder`，`event` ↔ `cyevent`，`email` ↔ `cymail`，`article` ↔ `cyfile` / `cydir` 或不包裹；其它已知值不能包裹这四种名词。不认识的 `content.type` 不查。
+- 评论：`text` 恰有一个 `relation: comment_on` 的引用并带正文；`like` / `dislike` / `bookmark` 恰有一个 `comment_on`、不包裹；`repost` 包裹目标；`quote` 包裹目标并带正文。`post` 要么有 `content`，要么有 `wraps`。
+
+`FeedObject::from_json_value_checked(value)` 同 MsgObject：先拒绝浮点数和封闭值域里不认识的值，再反序列化、校验，并确认重新序列化后的 ObjId 与收到的 JSON 一致（拒绝 `null`、空数组、`"mentions":{"dids":[]}` 等非 canonical 写法），返回由收到的 JSON 计算的 ObjId。
+
+带凭据的地址（例如日历的私密 iCal 地址）不能进对象。这条机器查不出来，由写对象的一方遵守。
+
+### 18.5 签名
+
+同 §5.2：需要签名时，FeedObject 的 JSON 是 JWT claims，header 的 `kid` 指向 `publisher` 的密钥或它授权的设备密钥；ObjId 只由 claims 计算。签名、验签由使用它的一方（HomeStation）按它的对象通用流程做，`feedobj.rs` 不另设 JWT 函数。
+
+### 18.6 子项
+
+`wraps`、`content.cover`、`content.media[].object` 是子项（§25）。`base_on` 和 `references` 指向的是别的宣告，不是这一条的内容，不算子项（同 MsgObject 的 `reply_to`、`relates_to`）。Recursive pin 一条 FeedObject，会连同它包裹的名词、名词的图片和正文一起保留。
+
+### 18.7 示例
+
+购物车里的一件外套降价了（上一条宣告是它加进购物车时的那条）：
+
+```json
+{
+  "kind": "post",
+  "publisher": "did:bns:alice",
+  "iat": 1796300000,
+  "content": { "type": "product", "title": "Trail Jacket", "summary": "$159 → $129",
+               "cover": "cyfile:2121212121212121212121212121212121212121212121212121212121212121" },
+  "wraps": "cyprod:4545454545454545454545454545454545454545454545454545454545454545",
+  "link": "https://shop.example.com/products/trail-jacket?variant=48213",
+  "source": { "kind": "web", "original_url": "https://shop.example.com/products/trail-jacket?variant=48213",
+              "name": "Northpeak", "captured_at_ms": 1796300000000, "section": "cart" },
+  "act": "changed",
+  "base_on": "cyfeed:f4f1ff5154a72d0acaeee42675d8af5fb3d76d9bebf8e6e19153a1e0e149c584"
+}
+```
+
+测试向量：`feedobj_tests.rs` 的 `feed_object_vectors`，设 `NDN_OBJECT_VECTORS_DIR` 时写出 `feed_object_vectors.json`，buckyos-websdk 的 `tests/feed_object_vectors.json` 就是它。
+
+## 19. 名词对象的共同规则
+
+商品（`cyprod`）、订单（`cyorder`）、活动与日程（`cyevent`）、邮件（`cymail`）是能被 FeedObject 包裹的名词。共用的结构和检查在 `src/ndn-lib/src/record_common.rs`。
+
+| 规则 | 做法 | 为什么 |
+| --- | --- | --- |
+| 只放事实 | 只放来源公布的、关于这个东西的事实；不放抓取者、抓取时间、在哪一处看到 | 两个人抓到同样的内容得同一个 ObjId；没变就没有新版本 |
+| 易变的计数不进 | 浏览数、销量、评论数、“N 人感兴趣”、精确的剩余库存和票数、商品页上的预计送达都不进 | 否则每抓一次都是新版本 |
+| 主人的状态分两类 | 属于“这个东西在来源里的样子”的进（订单状态、日程邀请里主人的答复）；主人随手改的不进（邮件的已读、星标、标签、文件夹） | 前者的变化正是要跟踪的；后者会把不变的东西变成很多版本 |
+| 身份键 | 每种对象按各自的规则从字段算出身份键，不另设 `uid` 字段 | 用它把同一个东西的各版本串起来 |
+| 内容引用只用 ObjId | 图片、附件、长正文都是 `cyfile`，写成 `cyfile:<hex>`；网址只作为数据（`url`） | |
+| 不用 `BaseContentObject` | 各类型直接定义自己的字段 | 同 §9 的说明 |
+| 时间 | 时刻用 Unix 毫秒整数（`*_ms`）；日期 `YYYY-MM-DD`；活动的当地时间 `YYYY-MM-DDTHH:MM:SS` 加 IANA 时区。不用带偏移的时间字符串 | 同一时刻的不同写法会得到不同 ObjId |
+| 钱 | Money：`{ "amount": 整数, "currency": "ISO 4217" }`，`amount` 以这个币种的最小单位计（美元按分，日元按元），非负；折扣也写正数，方向由字段名表示 | 不用浮点数 |
+| 整数 | 不超过 2^53-1 | JavaScript 里也精确 |
+| 文本 | 存原文，不翻译；没有控制字符（段落类字段可以有换行和制表符）、没有首尾空白、不是空字符串；每个字段有上限 | 写的一方清理、截短，接收方拒绝不合规的 |
+| 空值省略 | 空字符串、空数组、空对象、`null`、`false` 的开关都不写；`from_json_value_checked` 拒绝非 canonical 的写法 | 一种语义只有一种写法 |
+| 枚举 | 名词里的枚举值都是封闭的，不认识的值拒绝 | |
+| 扩展 | 来源特有的字段放 flatten 的 `meta`，键不能和标准字段重名，不许浮点数 | 同 FileObject、MsgObject |
+| 浮点数 | 不许；只有 `cyevent` 的 `place.geo` 例外 | 同 `cyfile` 的 `geo`（§10.1） |
+| 大小 | 对象 ≤ 64 KiB；内联文字超过上限时存成 `cyfile` 再引用 | 跨 Zone dispatch 的默认上限 |
+
+共用的结构：
+
+| 结构 | 形状 | 规则 |
+| --- | --- | --- |
+| Money | `{ amount, currency }` | `currency` 是三个大写字母 |
+| Party（人或组织） | `{ name?, email?, url?, did?, role?, rsvp?, self? }` | 至少有 `name`、`email`、`url` 之一；`name` ≤ 200；`email` 小写、带 `@`、≤ 254；`did` 只在来源自己写明时才填，不从邮箱推断；`role` ≤ 64 写来源的说法；`rsvp`（`accepted` / `declined` / `tentative` / `needs_action`）和 `self: true` 只用于活动的 `attendees` |
+| Place | `{ name?, address?, locality?, region?, country?, postal_code?, geo? }` | 至少有 `name` 或 `address`；`address` 是一行文字（≤ 500）；`country` 是 ISO 3166-1 的两个大写字母；`geo` 和 `cyfile` 的 `geo` 同形同规则（`lat`、`lon` 6 位小数，其余 1 位），不做逆地理编码 |
+| Recipient（收件人、账单人） | `{ name?, phone?, place: Place }` | `phone` 按页面上的写法，只去掉空白（≤ 40）；`place` 不带 `geo` |
+| 图片 | `"images": ["cyfile:…"]` | 至多 9 张，按来源的顺序 |
+| 长正文 | `"body": "cyfile:…"` | `text/markdown` 的文件 |
+| `lang` | BCP 47 | 原文的语言，取不到就省略 |
+
+每种名词都有 `validate()`、`from_json_value_checked()`（同 MsgObject）、`identity_key()`、`child_objs()`。测试向量：`record_tests.rs` 的 `record_object_vectors`，设 `NDN_OBJECT_VECTORS_DIR` 时写出 `record_object_vectors.json`（buckyos-websdk 的 `tests/record_object_vectors.json`），每个合法用例带 `object_id` 和 `identity_key`。
+
+## 20. ProductObject（ObjType: `cyprod`）
+
+实现：`src/ndn-lib/src/prodobj.rs`
+
+一个网站上的一件商品（选了规格时是那个规格）此刻公布的样子，包括主人看到的价格。价格和描述放在同一个对象里，不拆成商品和报价；价格变化靠聚合包裹它的 FeedObject 看出来。购物车、心愿单里的是商品，不是订单。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `site` | string，必填 | 网站的主机名，小写，去掉开头的 `www.` |
+| `site_id` | string ≤ 128 | 网站自己的商品编号（ASIN、SKU）；选了规格时是规格的编号 |
+| `url` | string，必填 | 商品页的网址 |
+| `name` | string，必填，≤ 300 | |
+| `brand` | string ≤ 120 | |
+| `mpn` | string ≤ 64 | 厂商型号 |
+| `gtin` | string | 14 位数字（GTIN-8 / 12 / 13 左补零），校验位正确；ISBN-13 也是 GTIN-13 |
+| `variant` | object | 选定的规格，原文的键值，至多 8 项，键 ≤ 64、值 ≤ 120 |
+| `category` | string ≤ 300 | 网站上的分类路径，用 ` > ` 连接 |
+| `images` | §19 | |
+| `offer` | object | 见下，不能是空对象 |
+| `rating_permille` | 0–1000 | 评分除以满分再乘 1000（4.6 / 5 → 920）。评论数不进 |
+| `lang` | §19 | |
+
+`offer`：`price`（一件的售价，不含运费和税）；看不到单一价格时改写 `low_price` / `high_price`（不和 `price` 同时出现，`low_price` ≤ `high_price`）；`list_price`（划线价）；`availability`（`in_stock` / `out_of_stock` / `preorder` / `backorder` / `limited` / `discontinued`）；`condition`（`new` / `used` / `refurbished` / `damaged`）；`seller`（平台上的第三方卖家，≤ 120）；`shipping`（页面写明的固定运费）。`offer` 里的钱用同一个币种。
+
+- **身份键**：`prod:<site>/<site_id>`；没有 `site_id` 时 `prod:<url>`。
+- **子项**：`images`。
+- 不进对象：评论数、销量、精确库存、预计送达、优惠券、会员价。不同的人看到的价格可能不同，对象记的就是主人看到的。
+
+## 21. OrderObject（ObjType: `cyorder`）
+
+实现：`src/ndn-lib/src/prodobj.rs`
+
+主人在一个网站上下的一张订单，只有商家给了订单号的才是订单。尽量收全：主人查历史订单时要看的（买了什么、花了多少、怎么付的、寄到哪里、发票）都在对象里，以后写评价也从这里进。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `site` | string，必填 | 同 `cyprod` |
+| `order_id` | string，必填，≤ 128 | 商家的订单号 |
+| `url` | string | 订单详情页 |
+| `placed_on` | 日期，必填 | 下单日期 |
+| `status` | 必填 | `placed` / `processing` / `shipped` / `delivered` / `cancelled` / `returned` / `refunded`；后四个是终态 |
+| `seller`、`buyer` | Party | |
+| `items` | 数组，1–100 项，必填 | 见下 |
+| `total` | Money | 实付总额 |
+| `charges` | ≤ 20 | `{ label ≤ 120, kind?, amount }`，`kind` 取 `subtotal` / `shipping` / `tax` / `discount` / `fee` / `gift_card` / `other`，按页面的顺序 |
+| `payments` | ≤ 10 | `{ method ≤ 60, last4?, amount? }`：`last4` 必须是 4 位数字 |
+| `ship_to`、`bill_to` | Recipient | |
+| `shipments` | ≤ 20 | `{ carrier?, tracking?, tracking_url?, status?, shipped_on?, expected_on?, delivered_on?, items? }`，不能是空对象；`status` 取 `shipped` / `delivered` / `returned`；`items` 是 `items` 的下标，互不相同 |
+| `refunds` | ≤ 20 | `{ amount, on?, reason? ≤ 300, items? }` |
+| `documents` | ≤ 20 | 发票、收据这类文件：`{ kind, number? ≤ 64, issued_on?, name? ≤ 200, object: cyfile }`，`kind` 取 `invoice` / `receipt` / `credit_note` / `packing_slip` / `return_label` / `other` |
+| `notes` | 段落 ≤ 1000 | 下单留言、礼品留言 |
+
+`items[]`：`{ name ≤ 300, site_id?, url?, variant?, image?: cyfile, quantity: 1–1000000, unit_price?, total?, seller?: Party, condition?, status?, return_by?: 日期, review_url? }`。`site_id`、`url` 的取法和 `cyprod` 相同，订单里的一项能对上同一身份键的商品；`status` 只在和整单不同时写；`review_url` 是网站给这一项写评价的入口。
+
+- **身份键**：`order:<site>/<order_id>`。
+- **子项**：`items[].image`、`documents[].object`。
+- 不进对象：完整卡号、有效期、安全码、账户密码和验证码；推荐和广告。
+
+## 22. EventObject（ObjType: `cyevent`）
+
+实现：`src/ndn-lib/src/eventobj.rs`
+
+一次活动或一条日程。公开的活动和主人日历里的日程是同一种对象。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `uid` | string，必填，≤ 512 | 来源给的身份：iCalendar 的 `UID`；网页上的活动用 `<site>/<活动编号>`，取不到编号时用网址 |
+| `recurrence_id` | 同 `start` 的写法 | 重复系列里被单独改过的那一次（iCalendar `RECURRENCE-ID`） |
+| `sequence` | 整数 | iCalendar 的 `SEQUENCE`。`DTSTAMP`、`LAST-MODIFIED`、`CREATED` 不进 |
+| `url` | string | 活动页 |
+| `title` | string，必填，≤ 300 | |
+| `summary` | 段落 ≤ 1000 | 简短说明；长的介绍放 `body` |
+| `body` | `cyfile` | 活动介绍，Markdown |
+| `all_day` | bool | 省略即 false，不写 `false` |
+| `start` / `end` | `YYYY-MM-DDTHH:MM:SS` | 当地时间，配 `tz`；不是全天时 `start` 必填；`end` 不早于 `start` |
+| `start_date` / `end_date` | 日期 | 全天活动，`start_date` 必填；`end_date` 包含在内、不早于 `start_date`（iCalendar 全天的 `DTEND` 不包含，换算时减一天） |
+| `tz` | IANA 时区名 | UTC 写 `UTC`；来源没给时区（浮动时间）就省略 |
+| `rrule`、`exdate` | | 写法同 AIWS `buckyos.calendar@1`；`exdate` ≤ 1000，写法同 `start`；超出 AIWS 子集的规则原样留在 `rrule` |
+| `status` | | `confirmed` / `tentative` / `cancelled` / `postponed` |
+| `attendance` | | `offline` / `online` / `mixed` |
+| `place` | Place | 可以带 `geo` |
+| `online_url` | string | 线上活动的入口 |
+| `organizer` | Party | |
+| `performers` | Party 数组，≤ 50 | 演讲人、表演者，`role` 写来源的说法 |
+| `attendees` | Party 数组，≤ 200 | 只有日历里的日程才有；每项必须带 `rsvp`；主人自己那一项带 `"self": true`，至多一项 |
+| `tickets` | ≤ 10 | `{ name?, price?, low_price?, high_price?, availability? }`，不能是空对象，价格规则同 `cyprod` 的 `offer`；剩余张数不进 |
+| `images` | §19 | |
+| `categories` | ≤ 8，每个 ≤ 120 | 来源给的分类 |
+| `lang` | §19 | |
+
+- **身份键**：`event:<uid>`；有 `recurrence_id` 时 `event:<uid>#<recurrence_id>`。
+- **子项**：`body`、`images`。
+- 时间写法固定到秒、不带偏移：同一时刻只有一种写法；重复的活动跨过夏令时，仍是当地的同一时刻。排序、提醒时按 `tz` 换算。
+- 换成 AIWS 日历表的一条是机械的（websdk `eventToCalendarRecord`）：`title`、`all_day`、时间、`status`（`postponed` 记作 `tentative`）、`ext.tz`、`ext.rrule`、`ext.exdate`、`ext.location`（`place` 的 `name` 和 `address` 拼成一行，线上活动用 `online_url`），`ext.source` 记 `{ object, uid, url }`。
+
+## 23. MailObject（ObjType: `cymail`）
+
+实现：`src/ndn-lib/src/mailobj.rs`
+
+一封电子邮件（RFC 5322 消息）。邮件发出后不变，一封信通常只有一个版本。和 `cymsg` 不同：`cymsg` 是 DID 之间的消息，`cymail` 装的是邮件地址、Message-ID 和线程头。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `message_id` | string ≤ 998 | `Message-ID` 头，连尖括号原样保留 |
+| `from` | Party，必填 | |
+| `sender` | Party | 和 `from` 不同时才写 |
+| `reply_to`、`to`、`cc`、`bcc` | Party 数组，各 ≤ 200 | `bcc` 只有主人发出的信才看得到 |
+| `subject` | string ≤ 998 | 解码后的主题 |
+| `date_ms` | 整数 | `Date` 头换成的 UTC 毫秒 |
+| `in_reply_to` | string ≤ 998 | |
+| `references` | ≤ 20，每个 ≤ 998 | 只留最后 20 个 |
+| `list_id` | string ≤ 998 | `List-Id` |
+| `text` | 段落 ≤ 8000 | 纯文本正文；更长时截短，全文在 `body` |
+| `body` | `cyfile` | 纯文本全文；`text` 放得下时不写 |
+| `html` | `cyfile` | HTML 正文的原文 |
+| `raw` | `cyfile` | 整封信的原文（`message/rfc822`） |
+| `attachments` | ≤ 32 | `{ name? ≤ 255, mime? ≤ 255, size?, object?: cyfile, cid? }`，不能是空对象；`cid` 是正文引用的内嵌图片；太大没存的只有名字、类型和大小 |
+| `lang` | §19 | |
+
+- **身份键**：`mail:<message_id>`；没有 `Message-ID` 时 `mail:<raw 的 ObjId>`；只从网页读、没有原文时，`mail:<from.email>/<date_ms>/<subject 的 SHA-256 的前 16 个十六进制字符>`（缺的部分写空）。
+- **子项**：`body`、`html`、`raw`、`attachments[].object`。
+- 有原文时，其余字段一律从原文机械解析：同一封信不论由谁、在哪里抓，都得到同一个对象。
+- 不进对象：文件夹、标签、已读、星标、重要性、推迟；`Received`、DKIM 等其他头（都在原文里）。
+
+## 24. PackageMeta（ObjType: `pkg`）
 
 实现：`src/package-lib/src/meta.rs`
 
@@ -990,14 +1298,16 @@ pub struct PackageMeta {
 
 `PackageMeta::from_str()` 通过 `name_lib::EncodedDocument` 读取 JSON/JWT 等编码文档，再反序列化为 `PackageMeta`。
 
-## 19. 当前可识别的标准对象子项遍历
+## 25. 当前可识别的标准对象子项遍历
 
-`KnownStandardObject::from_obj_data()` 当前识别四类对象：
+`KnownStandardObject::from_obj_data()` 当前识别九类对象：
 
 - `cydir` -> `KnownStandardObject::Dir`
 - `cyfile` -> `KnownStandardObject::File`
 - `clist` -> `KnownStandardObject::ChunkList`
 - `cymsg` -> `KnownStandardObject::Msg`（正文是 JSON 或 JWT，JWT 只取 claims，不验签）
+- `cyfeed` -> `KnownStandardObject::Feed`（同上，JSON 或 JWT）
+- `cyprod`、`cyorder`、`cyevent`、`cymail` -> `KnownStandardObject::Product` / `Order` / `Event` / `Mail`
 
 `get_child_objs()` 的行为：
 
@@ -1005,10 +1315,14 @@ pub struct PackageMeta {
 - 对 `FileObject`：解析 `content` 为 ObjId 并返回。
 - 对 `ChunkList`：返回每个 `ChunkId` 对应的 ObjId。
 - 对 `MsgObject`：返回 `content.refs` 里每个 `DataObj` 的 `obj_id`（附件）。`ServiceDid` 引用、`thread.reply_to`、`relates_to.target` 指向的是别的消息或服务，不是这条消息的内容，不算子项。
+- 对 `FeedObject`：返回 `wraps`、`content.cover`、`content.media[].object`。`base_on`、`references` 指向别的宣告，不算子项。
+- 对四种名词：返回各自写明的子项（§20–§23），都是 `cyfile`。
+
+所以 Recursive pin 一条 FeedObject，会沿 `wraps` 保留它包裹的名词，再沿名词保留图片、正文、附件和发票。
 
 这些子项就是 named store 级联展开（`parse_obj_refs`）与 NDN 递归拉取的边：Recursive pin 一条消息会级联保留它的附件；NDM 登记一条消息对象时，登记者也要持有它引用的附件。
 
-## 20. Rust 参考结构
+## 26. Rust 参考结构
 
 以下定义摘取当前实现的协议关键字段，省略了部分 impl：
 
@@ -1109,6 +1423,33 @@ pub struct ReceiptObj {
     pub status: ReceiptStatus,
     pub reason: Option<String>,
 }
+
+// v1，冻结（§18）
+pub struct FeedObject {
+    pub kind: FeedKind,
+    pub comment_type: Option<FeedCommentType>,
+    pub publisher: String,
+    pub iat: u64,
+    pub nonce: Option<String>,
+    pub entry: Option<String>,
+    pub content: Option<FeedContent>,
+    pub wraps: Option<String>,
+    pub references: Vec<FeedReference>,
+    pub tags: Vec<String>,
+    pub source: Option<FeedSource>,
+    pub act: Option<FeedAct>,
+    pub link: Option<String>,
+    pub publication_category: Option<String>,
+    pub base_on: Option<String>,
+    pub mentions: Option<FeedMentions>,
+    pub meta: BTreeMap<String, serde_json::Value>,
+}
+
+// §20–§23：字段见各节，都带 flatten 的 meta
+pub struct ProductObject { pub site: String, pub url: String, pub name: String, /* … */ }
+pub struct OrderObject { pub site: String, pub order_id: String, pub placed_on: String, pub status: String, pub items: Vec<OrderItem>, /* … */ }
+pub struct EventObject { pub uid: String, pub title: String, /* … */ }
+pub struct MailObject { pub from: Party, /* … */ }
 
 pub struct ChunkList {
     pub total_size: u64,
