@@ -359,3 +359,27 @@ async fn cyobj_records_are_published_only_when_their_id_holds() {
     let resp = client.get(format!("{BASE}/good")).send().await.unwrap();
     assert_eq!(resp.meta().cyfs_headers.obj_id.as_ref(), Some(&good_id));
 }
+
+#[tokio::test]
+async fn junk_left_by_file_managers_is_not_in_the_closure() {
+    let files = vec![("model.gguf", b"gguf".to_vec()), ("sub/b.bin", b"beta".to_vec()), ("empty/.keep", Vec::new())];
+    let tmp = TempDir::new().unwrap();
+    let (server, _, _) = make_server_client_pair(tmp.path()).await;
+    let root = server.config().semantic_root.clone();
+    for dir in ["clean", "junk"] {
+        write_files(&root.join(dir), &files);
+        std::fs::write(root.join(dir).join("dirobj.meta"), br#"{"name":"model"}"#).unwrap();
+    }
+    let junk = root.join("junk");
+    let names = [
+        ".DS_Store", "._model.gguf", ".git/HEAD", "sub/.DS_Store", "m.gguf.cyobj", "sub/dirobj.meta", "object.template",
+        "__MACOSX/._model.gguf", "Thumbs.db", "sub/ehthumbs.db", "desktop.ini", "$RECYCLE.BIN/x", "System Volume Information/x",
+    ];
+    write_files(&junk, &names.iter().map(|name| (*name, b"junk".to_vec())).collect::<Vec<_>>());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(junk.join("sub"), junk.join(".linked")).unwrap();
+    server.scan_and_objectify().await.unwrap();
+
+    let id_of = |name: &str| SidecarRecord::read_from(&root.join(format!("{name}.cyobj"))).unwrap().obj_id;
+    assert_eq!(id_of("junk"), id_of("clean"));
+}

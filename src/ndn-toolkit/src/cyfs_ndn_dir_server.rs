@@ -15,7 +15,8 @@
 //!   original file deleted after success).
 //! - **Directories** holding `dirobj.meta` become a PIKG `dir` form closure:
 //!   every `DirObject`, `FileObject` and chunk list of it is stored, so each is
-//!   served by id, and the root id depends only on names and content.
+//!   served by id, and the root id depends only on names and content. Hidden
+//!   names and what file managers leave behind are not in it.
 //! - **Dropped objects**: any other `.cyobj` (a sidecar record, or a bare object
 //!   named `<name>.<obj type>.cyobj`) is stored, so it is served by id too.
 //!
@@ -56,6 +57,17 @@ const INNER_PATH_DELIMITER: &str = "/@/";
 const SIDECAR_SUFFIX: &str = ".cyobj";
 const DIROBJ_META_FILE: &str = "dirobj.meta";
 const OBJECT_TEMPLATE_FILE: &str = "object.template";
+/// Besides hidden names, `.cyobj` records, the `dirobj.meta` marker and `object.template`, what an
+/// objectified directory leaves out: what file managers leave behind. `buckyos pikg build
+/// --content-dir` leaves out the same names.
+const NOT_CONTENT_NAMES: [&str; 6] = [
+    "__MACOSX",
+    "Thumbs.db",
+    "ehthumbs.db",
+    "desktop.ini",
+    "$RECYCLE.BIN",
+    "System Volume Information",
+];
 const DEFAULT_SCAN_INTERVAL: Duration = Duration::from_secs(60);
 const STREAM_BUF_SIZE: usize = 64 * 1024;
 const HASH_READ_PIECE: usize = 4 * 1024 * 1024;
@@ -1593,9 +1605,19 @@ struct ClosureEntry {
     is_dir: bool,
 }
 
-/// The entries an objectified directory holds, by name. Hidden entries, `.cyobj` records, the
-/// `dirobj.meta` marker and `object.template` are not content; a symlink counts when it points
-/// at a file; other special files are left out.
+/// Whether an entry of an objectified directory is not content: hidden names (`.DS_Store`, `._*`,
+/// `.git`, ...), `.cyobj` records, the `dirobj.meta` marker, `object.template` and
+/// [`NOT_CONTENT_NAMES`].
+fn is_not_content(name: &str) -> bool {
+    name.starts_with('.')
+        || name.ends_with(SIDECAR_SUFFIX)
+        || name == DIROBJ_META_FILE
+        || name == OBJECT_TEMPLATE_FILE
+        || NOT_CONTENT_NAMES.contains(&name)
+}
+
+/// The entries an objectified directory holds, by name, without what [`is_not_content`] names; a
+/// symlink counts when it points at a file; other special files are left out.
 fn closure_entries(dir: &Path) -> NdnResult<Vec<ClosureEntry>> {
     let read = std::fs::read_dir(dir)
         .map_err(|e| NdnError::IoError(format!("read_dir {} failed: {}", dir.display(), e)))?;
@@ -1606,11 +1628,7 @@ fn closure_entries(dir: &Path) -> NdnResult<Vec<ClosureEntry>> {
         let name = entry.file_name().into_string().map_err(|_| {
             NdnError::InvalidParam(format!("{} has a name that is not UTF-8", path.display()))
         })?;
-        if name.starts_with('.')
-            || name.ends_with(SIDECAR_SUFFIX)
-            || name == DIROBJ_META_FILE
-            || name == OBJECT_TEMPLATE_FILE
-        {
+        if is_not_content(&name) {
             continue;
         }
         let file_type = entry

@@ -69,12 +69,13 @@
 - 闭包中的每个 cydir、cyfile、clist 都存入 NamedStoreMgr，可以按 id 取：`GET <prefix>/<obj id>?resp=raw`。每个 chunk 也可以按 id 取：`GET <prefix>/<chunk id>`。
 - id 只取决于名字、目录结构和内容：同样的文件放在另一个路径下、mtime 不同，得到同一个 cydir id。
 - 根 `DirObject` 的 `name` 是 `dirobj.meta` 里的 `"name"`，没有时是目录自己的名字。
-- 不进入闭包的条目：
-  - 以 `.` 开头的条目（如 `.git`、`.cache`）
+- 不进入闭包的条目（按名字，在任何一层都一样；先按名字跳过，不看它是什么）：
+  - 以 `.` 开头的条目（如 `.DS_Store`、`._*`、`.git`、`.cache`、`.Trashes`、`.Spotlight-V100`）
   - `*.cyobj`、`dirobj.meta`、`object.template`
+  - 文件管理器留下的：`__MACOSX`、`Thumbs.db`、`ehthumbs.db`、`desktop.ini`、`$RECYCLE.BIN`、`System Volume Information`（大小写要完全相同）
   - 指向文件的符号链接按文件处理；其他符号链接和特殊文件跳过
 - 名字不是 UTF-8 或含 `\` 的条目会让整个目录对象化失败。
-- 与 `from_local_dir` 的唯一差别是隐藏文件：`from_local_dir` 会把它们算进去，这里不算。要两边 id 一致，目录里不要放隐藏文件。
+- websdk 的 `buckyos pikg build --content-dir`（模型 App 就地算权重的 `cydir`）用同一份名单；会让两边读法不同的条目（指向目录的符号链接、特殊文件）它直接拒绝。`from_local_dir` 和 `pikg.buildDirClosure` 不跳过任何名字，所以要和它们 id 一致，目录里不要放上面这些条目。
 - 扫描器用目录签名判断是否需要刷新：签名覆盖闭包内各条目的相对路径、类型、大小、mtime 和 `dirobj.meta` 的内容。只改 mtime 会重新计算，但 id 不变。
 
 ### dirobj.meta格式
