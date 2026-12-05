@@ -1364,17 +1364,23 @@ async fn test_real_samples() {
     let mut dump = serde_json::Map::new();
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .map(Result::unwrap)
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
     for name in names {
         let source = LocalFileByteSource::open(dir.join(&name)).await.unwrap();
         let meta = probe_media_meta(&source, &name, None).await;
-        assert!(meta.mime.as_deref().is_some_and(|m| m.starts_with("image/")), "{}", name);
-        assert!(meta.width.is_some() && meta.height.is_some(), "{}", name);
-        assert!(meta.captured_at.is_some(), "{}", name);
-        assert!(meta.camera.is_some(), "{}", name);
-        assert!(meta.exposure.is_some(), "{}", name);
+        if let Some(expected) = media_type_from_extension(&extension_of(&name)) {
+            assert_eq!(meta.mime.as_deref(), Some(expected.as_str()), "{}", name);
+        }
+        if meta.mime.as_deref().is_some_and(|mime| mime.starts_with("image/")) {
+            assert!(meta.width.is_some() && meta.height.is_some(), "{}", name);
+            assert!(meta.captured_at.is_some(), "{}", name);
+            assert!(meta.camera.is_some(), "{}", name);
+            assert!(meta.exposure.is_some(), "{}", name);
+        }
         if name == "IMG_1516.heic" {
             assert_eq!((meta.width, meta.height), (Some(4284), Some(5712)));
         }

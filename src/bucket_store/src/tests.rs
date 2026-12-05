@@ -1169,14 +1169,14 @@ mod ndn {
         e.store.ensure_bucket(&id, &decl("data", "temp", serde_json::json!({"default_ttl_days": 1}))).unwrap();
         let c = caller("alice", "app", &[(&id, ALL)]);
         let obj = file(&e.store, "t.txt", b"short").await;
-        let mut req = put("t", &obj);
-        req.expires_at = Some(now_ms() + 30);
-        e.store.put(&id, &c, req).await.unwrap();
+        e.store.put(&id, &c, put("t", &obj)).await.unwrap();
         let root = ObjId::new(&obj).unwrap();
         let issued = e.store.create_access_token(&id, &c, token_req(Some("t"), None, &[Action::Read])).await.unwrap();
         assert!(e.store.ndn_bound_in(&id, &root).unwrap());
         assert!(e.store.ndn_token_covers(&issued.token, &root));
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let mut expired = put("t", &obj);
+        expired.expires_at = Some(now_ms() - 1);
+        e.store.put(&id, &c, expired).await.unwrap();
         assert!(!e.store.ndn_bound_in(&id, &root).unwrap());
         assert!(!e.store.ndn_token_covers(&issued.token, &root));
     }
