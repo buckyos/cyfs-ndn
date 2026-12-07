@@ -294,8 +294,8 @@ impl FSMetaService {
         )
         .map_err(|e| RPCErrors::ReasonError(format!("open db failed: {}", e)))?;
         Self::init_connection(&conn)?;
+        Self::check_schema(&conn)?;
         Self::create_schema(&conn)?;
-        Self::migrate_schema(&conn)?;
         let root_inode = Self::ensure_root_dir(&conn)?;
         let conn = Arc::new(Mutex::new(conn));
 
@@ -561,107 +561,44 @@ impl FSMetaService {
         Ok(())
     }
 
-    fn migrate_schema(conn: &Connection) -> Result<(), RPCErrors> {
-        let has_nodes_ref_by = conn
-            .query_row(
-                "SELECT 1 FROM pragma_table_info('nodes') WHERE name = 'ref_by' LIMIT 1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(map_db_err)?
-            .is_some();
-        if !has_nodes_ref_by {
-            conn.execute("ALTER TABLE nodes ADD COLUMN ref_by INTEGER", [])
-                .map_err(map_db_err)?;
-        }
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_nodes_ref_by ON nodes(ref_by)",
-            [],
-        )
-        .map_err(map_db_err)?;
-
-        let dentry_ddl = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'dentries'",
-                [],
+    fn check_schema(conn: &Connection) -> Result<(), RPCErrors> {
+        let table_sql = |table: &str| {
+            conn.query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
                 |row| row.get::<_, String>(0),
             )
             .optional()
-            .map_err(|e| RPCErrors::ReasonError(format!("query schema failed: {}", e)))?;
-
-        let Some(ddl) = dentry_ddl else {
+            .map_err(map_db_err)
+        };
+        let has_column = |table: &str, column: &str| {
+            conn.query_row(
+                "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
+                params![table, column],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(map_db_err)
+        };
+        let found = if table_sql("nodes")?.is_some() && !has_column("nodes", "ref_by")? {
+            "table nodes without column ref_by"
+        } else if let Some(ddl) = table_sql("dentries")? {
+            if !has_column("dentries", "dentry_id")? {
+                "table dentries without column dentry_id"
+            } else if !ddl
+                .contains("target_type = 3 AND target_inode_id IS NULL AND target_obj_id IS NOT NULL")
+            {
+                "table dentries with symlink targets stored as inodes"
+            } else {
+                return Ok(());
+            }
+        } else {
             return Ok(());
         };
-
-        let has_dentry_id = ddl.contains("dentry_id INTEGER PRIMARY KEY");
-        let has_symlink_constraint = ddl
-            .contains("target_type = 3 AND target_inode_id IS NULL AND target_obj_id IS NOT NULL");
-        if !has_dentry_id || !has_symlink_constraint {
-            conn.execute_batch(
-                "BEGIN IMMEDIATE;
-                 ALTER TABLE dentries RENAME TO dentries_old;
-                 CREATE TABLE dentries (
-                    dentry_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    parent_inode_id INTEGER NOT NULL,
-                    name TEXT NOT NULL,
-                    target_type INTEGER NOT NULL,
-                    target_inode_id INTEGER,
-                    target_obj_id BLOB,
-                    mtime INTEGER,
-                    UNIQUE (parent_inode_id, name),
-                    CHECK (
-                        (target_type = 0 AND target_inode_id IS NOT NULL AND target_obj_id IS NULL) OR
-                        (target_type = 1 AND target_inode_id IS NULL AND target_obj_id IS NOT NULL) OR
-                        (target_type = 2 AND target_inode_id IS NULL AND target_obj_id IS NULL) OR
-                        (target_type = 3 AND target_inode_id IS NULL AND target_obj_id IS NOT NULL)
-                    )
-                 );
-                 INSERT INTO dentries(parent_inode_id, name, target_type, target_inode_id, target_obj_id, mtime)
-                    SELECT
-                        parent_inode_id,
-                        name,
-                        target_type,
-                        CASE
-                            WHEN target_type = 3 THEN NULL
-                            ELSE target_inode_id
-                        END AS target_inode_id,
-                        CASE
-                            WHEN target_type = 3 AND target_obj_id IS NULL AND target_inode_id IS NOT NULL
-                                THEN CAST(printf('legacy-inode:%lld', target_inode_id) AS BLOB)
-                            WHEN target_type = 3
-                                THEN target_obj_id
-                            ELSE target_obj_id
-                        END AS target_obj_id,
-                        mtime
-                    FROM dentries_old;
-                 DROP TABLE dentries_old;
-                 CREATE INDEX IF NOT EXISTS idx_dentries_target_inode ON dentries(target_inode_id);
-                 CREATE INDEX IF NOT EXISTS idx_dentries_target_obj ON dentries(target_obj_id);
-                 CREATE UNIQUE INDEX IF NOT EXISTS uniq_inode_target
-                    ON dentries(target_inode_id)
-                    WHERE target_type = 0;
-                 COMMIT;",
-            )
-            .map_err(|e| RPCErrors::ReasonError(format!("migrate schema failed: {}", e)))?;
-        }
-
-        conn.execute("UPDATE nodes SET ref_by = NULL", [])
-            .map_err(map_db_err)?;
-        conn.execute(
-            "UPDATE nodes
-             SET ref_by = (
-                SELECT dentry_id
-                FROM dentries d
-                WHERE d.target_type = ?1
-                  AND d.target_inode_id = nodes.inode_id
-                LIMIT 1
-             )",
-            params![DENTRY_TARGET_INODE],
-        )
-        .map_err(map_db_err)?;
-
-        Ok(())
+        Err(RPCErrors::ReasonError(format!(
+            "unsupported fs_meta schema: found {found}, expected the current fs_meta layout"
+        )))
     }
 
     fn ensure_root_dir(conn: &Connection) -> Result<IndexNodeId, RPCErrors> {
@@ -4765,16 +4702,9 @@ fn parse_dentry(row: &rusqlite::Row<'_>) -> Result<DentryRecord, RPCErrors> {
         }
         DENTRY_TARGET_TOMBSTONE => DentryTarget::Tombstone,
         DENTRY_TARGET_SYMLINK => {
-            if let Some(blob) = target_obj_id {
-                DentryTarget::SymLink(symlink_path_from_blob(blob)?)
-            } else if let Some(id) = target_inode_id {
-                // Legacy fallback for early symlink-as-inode format.
-                DentryTarget::SymLink(format!("legacy-inode:{}", id))
-            } else {
-                return Err(RPCErrors::ReasonError(
-                    "missing symlink target path".to_string(),
-                ));
-            }
+            DentryTarget::SymLink(symlink_path_from_blob(target_obj_id.ok_or_else(|| {
+                RPCErrors::ReasonError("missing symlink target path".to_string())
+            })?)?)
         }
         _ => return Err(RPCErrors::ReasonError("invalid dentry target".to_string())),
     };

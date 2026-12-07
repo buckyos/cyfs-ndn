@@ -125,7 +125,6 @@ pub struct OutboxEntry {
 pub enum ItemState {
     Present,
     Shadow,
-    Incompleted,
 }
 
 impl ItemState {
@@ -133,16 +132,14 @@ impl ItemState {
         match self {
             ItemState::Present => "present",
             ItemState::Shadow => "shadow",
-            ItemState::Incompleted => "incompleted",
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn from_str(s: &str) -> Option<Self> {
         match s {
-            "present" => ItemState::Present,
-            "shadow" => ItemState::Shadow,
-            "incompleted" => ItemState::Incompleted,
-            _ => ItemState::Present,
+            "present" => Some(ItemState::Present),
+            "shadow" => Some(ItemState::Shadow),
+            _ => None,
         }
     }
 

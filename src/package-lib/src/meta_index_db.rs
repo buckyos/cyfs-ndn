@@ -29,7 +29,6 @@ use crate::meta::*;
 use crate::package_id::*;
 use chrono::Utc;
 use log::*;
-use ndn_lib::ObjId;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Result as SqliteResult};
 use semver::*;
 use serde_json::Value;
@@ -345,48 +344,25 @@ impl MetaIndexDb {
         metaobjid: &str,
     ) -> PkgResult<Option<(String, PackageMeta)>> {
         let conn = self.open_connection()?;
-        for candidate in Self::metaobjid_candidates(metaobjid) {
-            let pkg_meta_str = conn
-                .query_row(
-                    "SELECT pkg_meta FROM pkg_metas WHERE metaobjid = ?",
-                    params![candidate],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(|e| PkgError::SqlError(e.to_string()))?;
+        let pkg_meta_str = conn
+            .query_row(
+                "SELECT pkg_meta FROM pkg_metas WHERE metaobjid = ?",
+                params![metaobjid],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| PkgError::SqlError(e.to_string()))?;
 
-            let Some(pkg_meta_str) = pkg_meta_str else {
-                continue;
-            };
+        let Some(pkg_meta_str) = pkg_meta_str else {
+            return Ok(None);
+        };
 
-            let pkg_meta = PackageMeta::from_str(pkg_meta_str.as_str())?;
-            if !Self::pkg_meta_matches_package_id(package_id, &pkg_meta) {
-                return Ok(None);
-            }
-
-            return Ok(Some((candidate, pkg_meta)));
+        let pkg_meta = PackageMeta::from_str(pkg_meta_str.as_str())?;
+        if !Self::pkg_meta_matches_package_id(package_id, &pkg_meta) {
+            return Ok(None);
         }
 
-        Ok(None)
-    }
-
-    fn metaobjid_candidates(metaobjid: &str) -> Vec<String> {
-        let mut candidates = Vec::new();
-        candidates.push(metaobjid.to_string());
-
-        if let Ok(objid) = ObjId::new(metaobjid) {
-            let hex = objid.to_string();
-            if !candidates.contains(&hex) {
-                candidates.push(hex);
-            }
-
-            let base32 = objid.to_base32();
-            if !candidates.contains(&base32) {
-                candidates.push(base32);
-            }
-        }
-
-        candidates
+        Ok(Some((metaobjid.to_string(), pkg_meta)))
     }
 
     fn pkg_meta_matches_package_id(package_id: &PackageId, pkg_meta: &PackageMeta) -> bool {
@@ -1221,6 +1197,18 @@ mod tests {
         let (metaobjid, pkg_meta) = exact_by_objid.unwrap();
         assert_eq!(metaobjid, META2_ID);
         assert_eq!(pkg_meta.version, "1.1.0");
+
+        const BASE32_KEYED_ID: &str =
+            "pkg:0909090909090909090909090909090909090909090909090909090909090909";
+        meta_db.add_pkg_meta(
+            &ndn_lib::ObjId::new(BASE32_KEYED_ID).unwrap().to_base32(),
+            &test_pkg_meta_str2,
+            "author1",
+            None,
+        )?;
+        assert!(meta_db
+            .get_pkg_meta(&format!("test-pkg#{}", BASE32_KEYED_ID))?
+            .is_none());
 
         assert!(matches!(
             meta_db.get_pkg_meta(&format!("test-pkg#1.1.0#{}", META2_ID)),

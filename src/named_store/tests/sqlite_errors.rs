@@ -1,7 +1,7 @@
 //! Lock admission and error propagation regressions for NamedLocalStoreDB.
 
-use named_store::NamedLocalStoreDB;
-use ndn_lib::{NdnError, ObjId};
+use named_store::{ChunkItem, ChunkStoreState, ItemState, NamedLocalStoreDB};
+use ndn_lib::{ChunkHasher, ChunkId, HashMethod, NdnError, ObjId};
 use rusqlite::{params, Connection};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -150,4 +150,57 @@ fn unreadable_object_state_is_not_treated_as_a_missing_object() {
         .unwrap();
     assert_eq!(state, vec![0, 255]);
     assert_eq!(body, BODY);
+}
+
+#[test]
+fn chunk_states_outside_the_current_set_are_rejected() {
+    let (_root, store, other) = setup();
+    let body = b"chunk";
+    let hash = ChunkHasher::new(None).unwrap().calc_from_bytes(body);
+    let id =
+        ChunkId::from_mix_hash_result_by_hash_method(body.len() as u64, &hash, HashMethod::Sha256)
+            .unwrap();
+    store
+        .set_chunk_item(&ChunkItem::new(&id, body.len() as u64))
+        .unwrap();
+    assert_eq!(
+        store.get_chunk_item(&id).unwrap().chunk_state,
+        ChunkStoreState::New
+    );
+
+    for state in ["incompleted", "unknown"] {
+        other
+            .execute(
+                "UPDATE chunk_items SET chunk_state = ?1 WHERE chunk_id = ?2",
+                params![state, id.to_string()],
+            )
+            .unwrap();
+        let error = store.get_chunk_item(&id).unwrap_err();
+        assert!(
+            matches!(&error, NdnError::DbError(message)
+                if message.contains(&format!("unsupported chunk_state \"{state}\""))),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn object_states_outside_the_current_set_are_rejected() {
+    let (_root, store, other) = setup();
+    store
+        .put_object_gc_aware(&object_id(), "cydir", BODY)
+        .unwrap();
+    assert_eq!(
+        store.debug_dump_expand_state(&object_id()).unwrap().state,
+        ItemState::Present
+    );
+
+    other
+        .execute(
+            "UPDATE objects SET state = 'incompleted' WHERE obj_id = ?1",
+            params![object_id().to_string()],
+        )
+        .unwrap();
+    let error = store.debug_dump_expand_state(&object_id()).unwrap_err();
+    assert!(matches!(error, NdnError::InvalidData(_)), "{error:?}");
 }

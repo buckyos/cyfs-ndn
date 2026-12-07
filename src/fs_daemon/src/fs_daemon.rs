@@ -51,7 +51,6 @@ pub struct FsDaemonRunOptions {
 #[serde(default)]
 struct StoreLayoutConfigFile {
     epoch: u64,
-    #[serde(alias = "targets")]
     stores: Vec<StoreConfigEntry>,
     total_capacity: Option<u64>,
     total_used: Option<u64>,
@@ -72,7 +71,6 @@ impl Default for StoreLayoutConfigFile {
 #[serde(default)]
 struct StoreConfigEntry {
     store_id: Option<String>,
-    #[serde(alias = "base_dir", alias = "root_path", alias = "store_path")]
     path: PathBuf,
     capacity: Option<u64>,
     used: Option<u64>,
@@ -98,15 +96,11 @@ impl Default for StoreConfigEntry {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 struct FsDaemonServiceConfig {
-    #[serde(alias = "instance", alias = "cyfs_instance_id")]
     instance_id: String,
     #[serde(default)]
     http_backend_links: HashMap<String, String>,
-    #[serde(alias = "buffer_dir", alias = "fs_buffer_path")]
     fs_buffer_dir: PathBuf,
-    #[serde(alias = "meta_db_path", alias = "fs_meta_path")]
     fs_meta_db_path: PathBuf,
-    #[serde(alias = "buffer_size_limit")]
     fs_buffer_size_limit: u64,
 }
 

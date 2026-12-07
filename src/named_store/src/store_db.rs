@@ -1,7 +1,7 @@
 use crate::gc_types::*;
 use log::{debug, warn};
 use ndn_lib::{ChunkId, KnownStandardObject, NdnError, NdnResult, ObjId};
-use rusqlite::types::{FromSql, ToSql, ValueRef};
+use rusqlite::types::{FromSql, FromSqlError, ToSql, ValueRef};
 use rusqlite::{ffi, params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::cell::Cell;
 use std::collections::hash_map::RandomState;
@@ -208,19 +208,17 @@ pub enum ChunkStoreState {
 }
 
 impl ChunkStoreState {
-    pub fn from_str(s: &str) -> Self {
-        match s {
+    pub fn from_str(s: &str) -> Option<Self> {
+        Some(match s {
             "new" => ChunkStoreState::New,
             "completed" => ChunkStoreState::Completed,
-            // 向后兼容：旧数据库中的 incompleted 按 New 处理
-            "incompleted" => ChunkStoreState::New,
             "disabled" => ChunkStoreState::Disabled,
             "not_exist" => ChunkStoreState::NotExist,
             "local_link" => ChunkStoreState::LocalLink(ChunkLocalInfo::default()),
             // SameAs target will be filled from local_info column when reading
             "same_as" => ChunkStoreState::SameAs(ObjId::new_by_raw(String::new(), Vec::new())),
-            _ => ChunkStoreState::NotExist,
-        }
+            _ => return None,
+        })
     }
 
     pub fn to_str(&self) -> String {
@@ -270,8 +268,15 @@ impl ToSql for ChunkStoreState {
 
 impl FromSql for ChunkStoreState {
     fn column_result(value: ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
-        let s = value.as_str().unwrap_or("not_exist");
-        Ok(ChunkStoreState::from_str(s))
+        let s = value.as_str()?;
+        ChunkStoreState::from_str(s).ok_or_else(|| {
+            FromSqlError::Other(
+                format!(
+                    "unsupported chunk_state {s:?}, expected one of new, completed, disabled, not_exist, local_link, same_as"
+                )
+                .into(),
+            )
+        })
     }
 }
 
@@ -411,7 +416,6 @@ impl NamedLocalStoreDB {
                 chunk_state        TEXT NOT NULL,
                 local_path         TEXT,
                 local_info         TEXT,
-                progress           TEXT,
                 create_time        INTEGER NOT NULL,
                 update_time        INTEGER NOT NULL,
                 state              TEXT    NOT NULL DEFAULT 'present',
@@ -507,9 +511,9 @@ impl NamedLocalStoreDB {
                 let local_info_str = serde_json::to_string(local_info).unwrap();
                 conn.execute(
                     "INSERT OR REPLACE INTO chunk_items
-                    (chunk_id, chunk_size, chunk_state, local_path, local_info, progress,
+                    (chunk_id, chunk_size, chunk_state, local_path, local_info,
                      create_time, update_time, state, owned_bytes, logical_size)
-                    VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, 'present', 0, ?2)",
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'present', 0, ?2)",
                     params![
                         chunk_item.chunk_id.to_string(),
                         chunk_item.chunk_size as i64,
@@ -528,9 +532,9 @@ impl NamedLocalStoreDB {
             ChunkStoreState::SameAs(chunk_list_id) => {
                 conn.execute(
                     "INSERT OR REPLACE INTO chunk_items
-                    (chunk_id, chunk_size, chunk_state, local_info, progress,
+                    (chunk_id, chunk_size, chunk_state, local_info,
                      create_time, update_time, state, owned_bytes, logical_size)
-                    VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, 'present', 0, ?2)",
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'present', 0, ?2)",
                     params![
                         chunk_item.chunk_id.to_string(),
                         chunk_item.chunk_size as i64,
@@ -558,9 +562,9 @@ impl NamedLocalStoreDB {
                 };
                 conn.execute(
                     "INSERT OR REPLACE INTO chunk_items
-                    (chunk_id, chunk_size, chunk_state, progress,
+                    (chunk_id, chunk_size, chunk_state,
                      create_time, update_time, state, owned_bytes, logical_size)
-                    VALUES (?1, ?2, ?3, '', ?4, ?5, ?6, ?7, ?2)",
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?2)",
                     params![
                         chunk_item.chunk_id.to_string(),
                         chunk_item.chunk_size as i64,
@@ -1727,6 +1731,12 @@ impl NamedLocalStoreDB {
                 }
                 _ => db_error(e),
             })?;
+        let state = ItemState::from_str(&row.0).ok_or_else(|| {
+            NdnError::InvalidData(format!(
+                "unsupported object state {:?}, expected present or shadow",
+                row.0
+            ))
+        })?;
 
         let incoming_count: i64 = conn
             .query_row(
@@ -1766,7 +1776,7 @@ impl NamedLocalStoreDB {
 
         Ok(ExpandDebug {
             obj_id: obj_id.clone(),
-            state: ItemState::from_str(&row.0),
+            state,
             eviction_class: row.1 as u32,
             children_expanded: row.2 != 0,
             fs_anchor_count: row.3 as u32,

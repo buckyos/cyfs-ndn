@@ -34,7 +34,6 @@ use tokio::sync::{Mutex, RwLock};
 #[serde(default)]
 struct StoreLayoutConfigFile {
     epoch: u64,
-    #[serde(alias = "targets")]
     stores: Vec<StoreConfigEntry>,
     total_capacity: Option<u64>,
     total_used: Option<u64>,
@@ -55,7 +54,6 @@ impl Default for StoreLayoutConfigFile {
 #[serde(default)]
 struct StoreConfigEntry {
     store_id: Option<String>,
-    #[serde(alias = "base_dir", alias = "root_path", alias = "store_path")]
     path: PathBuf,
     device_did: String,
     capacity: Option<u64>,

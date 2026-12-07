@@ -2840,4 +2840,76 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("UNIQUE"));
     }
+
+    #[tokio::test]
+    async fn existing_databases_must_already_have_the_current_layout() {
+        ensure_test_logging_once();
+        let tmp_dir = TempDir::new().unwrap();
+        let current = tmp_dir.path().join("current.db");
+        drop(FSMetaService::new(current.to_str().unwrap()).unwrap());
+        drop(FSMetaService::new(current.to_str().unwrap()).unwrap());
+
+        let cases = [
+            (
+                "CREATE TABLE nodes (
+                    inode_id INTEGER PRIMARY KEY,
+                    state INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )",
+                "table nodes without column ref_by",
+            ),
+            (
+                "CREATE TABLE dentries (
+                    parent_inode_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    target_type INTEGER NOT NULL,
+                    target_inode_id INTEGER,
+                    target_obj_id BLOB,
+                    mtime INTEGER,
+                    PRIMARY KEY (parent_inode_id, name)
+                ) WITHOUT ROWID",
+                "table dentries without column dentry_id",
+            ),
+            (
+                "CREATE TABLE dentries (
+                    dentry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    parent_inode_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    target_type INTEGER NOT NULL,
+                    target_inode_id INTEGER,
+                    target_obj_id BLOB,
+                    mtime INTEGER,
+                    UNIQUE (parent_inode_id, name)
+                );
+                INSERT INTO dentries (parent_inode_id, name, target_type, target_inode_id)
+                    VALUES (1, 'link', 3, 7)",
+                "table dentries with symlink targets stored as inodes",
+            ),
+        ];
+        let schema = |conn: &rusqlite::Connection| -> Vec<(String, Option<String>)> {
+            conn.prepare("SELECT name, sql FROM sqlite_master ORDER BY name")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        for (index, (ddl, found)) in cases.into_iter().enumerate() {
+            let path = tmp_dir.path().join(format!("old-{index}.db"));
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(ddl).unwrap();
+            let schema_before = schema(&conn);
+            drop(conn);
+
+            let err = match FSMetaService::new(path.to_str().unwrap()) {
+                Ok(_) => panic!("{found}: an old layout was accepted"),
+                Err(err) => err.to_string(),
+            };
+            assert!(err.contains("unsupported fs_meta schema"), "{err}");
+            assert!(err.contains(found), "{err}");
+
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(schema_before, schema(&conn), "{found}: the database was changed");
+        }
+    }
 }
