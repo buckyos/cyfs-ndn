@@ -626,6 +626,42 @@ async fn snapshot_restore_and_verify() {
     assert!(e.store.ndm().list_pins_by_owner("bucket-snapshot:", None, 10).await.unwrap().is_empty());
 }
 
+async fn finance_bucket(e: &Env) -> (BucketId, Caller) {
+    let id = user_bucket("app", "alice", "finance");
+    e.store.ensure_bucket(&id, &decl("data", "app_data", serde_json::json!({}))).unwrap();
+    let owner = caller("alice", "app", &[(&id, ALL)]);
+    for (key, body) in [("2025/q1/jan", "1"), ("2025/q1/feb", "22"), ("2025/q2/apr", "333"), ("2025/summary", "4444"), ("readme", "55555")] {
+        let f = file(&e.store, key, body.as_bytes()).await;
+        e.store.put(&id, &owner, put(key, &f)).await.unwrap();
+    }
+    (id, owner)
+}
+
+#[tokio::test]
+async fn snapshots_of_the_same_tree_repeat() {
+    let e = env().await;
+    let (id, owner) = finance_bucket(&e).await;
+    let first = e.store.snapshot(&id, &owner, None, false).await.unwrap();
+    let tree_id = ObjId::new(&first.tree_obj_id).unwrap();
+    let stored = e.store.ndm().get_object(&tree_id).await.unwrap();
+    let tree: ndn_lib::DirObject = ndn_lib::load_named_obj(&stored).unwrap();
+    assert_eq!(tree.gen_obj_id().unwrap(), (tree_id.clone(), stored.clone()), "stored as its canonical text");
+    for _ in 0..4 {
+        let again = e.store.snapshot(&id, &owner, None, false).await.unwrap();
+        assert_eq!(again.tree_obj_id, first.tree_obj_id);
+    }
+
+    let older = serde_json::to_string(&tree).unwrap();
+    assert_ne!(older, stored);
+    let e2 = env().await;
+    let (id2, owner2) = finance_bucket(&e2).await;
+    e2.store.ndm().put_object(&tree_id, &older).await.unwrap();
+    let snap = e2.store.snapshot(&id2, &owner2, None, false).await.unwrap();
+    assert_eq!(snap.tree_obj_id, first.tree_obj_id);
+    assert_eq!(e2.store.ndm().get_object(&tree_id).await.unwrap(), older, "the older layout is reused as stored");
+    assert_eq!(e2.store.read_manifest(&ObjId::new(&snap.root_obj_id).unwrap()).await.unwrap().entries.len(), 5);
+}
+
 async fn body_bytes(r: ::http::Response<crate::http::HttpBody>) -> Vec<u8> {
     r.into_body().collect().await.unwrap().to_bytes().to_vec()
 }

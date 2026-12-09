@@ -9,7 +9,7 @@ use crate::error::*;
 use crate::store::{count_refs, BucketStore};
 use crate::types::*;
 use named_store::{NamedDataMgr, PinScope};
-use ndn_lib::{load_named_obj, DirObject, ObjId, SimpleMapItem, OBJ_TYPE_DIR, OBJ_TYPE_FILE};
+use ndn_lib::{load_named_obj, DirObject, NdnError, ObjId, SimpleMapItem, OBJ_TYPE_DIR, OBJ_TYPE_FILE};
 use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -153,11 +153,17 @@ fn store_tree<'a>(
                 dir.object_map.insert(entry, SimpleMapItem::ObjId(obj.clone()));
             }
         }
-        let (id, _) = dir.gen_obj_id().map_err(store_err)?;
-        let body = serde_json::to_string(&dir)?;
-        ndm.put_object(&id, &body).await.map_err(store_err)?;
+        let (id, body) = dir.gen_obj_id().map_err(store_err)?;
+        put_dir(ndm, &id, &body).await?;
         Ok((id, dir.total_size))
     })
+}
+
+async fn put_dir(ndm: &NamedDataMgr, id: &ObjId, body: &str) -> BucketResult<()> {
+    match ndm.put_object(id, body).await {
+        Ok(()) | Err(NdnError::AlreadyExists(_)) => Ok(()),
+        Err(e) => Err(store_err(e)),
+    }
 }
 
 fn random_id() -> String {
@@ -231,8 +237,8 @@ impl BucketStore {
         let mut root = DirObject::new(Some(format!("{}@{}", id.name, now)));
         root.add_file("manifest".into(), serde_json::to_value(&manifest_file)?, manifest_file.size).map_err(store_err)?;
         root.add_directory("tree".into(), tree_id.clone(), tree_size).map_err(store_err)?;
-        let (root_id, _) = root.gen_obj_id().map_err(store_err)?;
-        self.ndm.put_object(&root_id, &serde_json::to_string(&root)?).await.map_err(store_err)?;
+        let (root_id, root_body) = root.gen_obj_id().map_err(store_err)?;
+        put_dir(&self.ndm, &root_id, &root_body).await?;
         let snapshot_id = random_id();
         self.ndm
             .pin(&root_id, &snapshot_owner(&snapshot_id), PinScope::Recursive, None)
