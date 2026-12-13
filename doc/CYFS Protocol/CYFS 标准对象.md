@@ -30,6 +30,7 @@
 | `cyorder` | `OrderObject` | 已实现（§21） |
 | `cyevent` | `EventObject` | 已实现（§22） |
 | `cymail` | `MailObject` | 已实现（§23） |
+| `cyfoot` | `FootprintObject` | 已实现（§27） |
 | `pkg` | `PackageMeta` | 已实现，位于 `package-lib` |
 | `cymap` | `SimpleObjectMap` | 已实现，主要作为容器组件使用 |
 | `cylist` | simple object list | 仅保留类型常量，当前没有独立结构实现 |
@@ -1307,6 +1308,7 @@ pub struct PackageMeta {
 - `clist` -> `KnownStandardObject::ChunkList`
 - `cymsg` -> `KnownStandardObject::Msg`（正文是 JSON 或 JWT，JWT 只取 claims，不验签）
 - `cyfeed` -> `KnownStandardObject::Feed`（同上，JSON 或 JWT）
+- `cyfoot` -> `KnownStandardObject::Footprint`，先章图、后附件，按首次出现去重。
 - `cyprod`、`cyorder`、`cyevent`、`cymail` -> `KnownStandardObject::Product` / `Order` / `Event` / `Mail`
 
 `get_child_objs()` 的行为：
@@ -1463,3 +1465,17 @@ pub struct PackageMeta {
     pub deps: HashMap<String, String>,
 }
 ```
+
+## 27. FootprintObject（`cyfoot`）
+
+一个对象只记录一个人对一次到达、离开或到访的陈述。举例说明最小正文。
+
+```json
+{"v":1,"actor":"did:bns:alice","visit_id":"b7c3e1d8426f4a59941763bc0a5d128f","kind":"arrive","occurred_at_ms":1774658400000,"place":{"name":"樱花园"}}
+```
+
+- `actor` 是本人 DID。`visit_id` 为安全随机的 16 字节小写十六进制串。一次访问用 `arrive` 和 `leave` 共用标识与地点快照，或只用一个独立的 `checkin`。再次到访另取标识。
+- `occurred_at_ms` 为 0 到 253402300799999 的 UTC Unix 毫秒整数。`tz` 可记录当地时区。`place` 至少给出名称或地址。`geo` 中经纬度最多六位小数，其他测量值最多一位，精度半径非负。
+- 可选 `companions` 最多 20 人，每项提供 `name` 和可选 DID。DID 互异并排除本人。`title` 最多 300 字符，`note` 最多 1000 字符。`stamp` 和至多九项互异有序的 `attachments` 只接受 `cyfile`。章可以同时出现在附件中。
+- 正文按 RFC 8785 编码，最多 64 KiB。对象 ID 为 `cyfoot:` 加正文 SHA-256 小写十六进制。未知字段只接受顶层 `x_*` 扩展，扩展参与摘要，不参与授权、子项遍历和配对。身份键为 `footprint:` 加规范数组 `["cyfoot", actor, visit_id, kind]` 的 SHA-256 小写十六进制。
+- 原始 JSON 和相同 claims 的 JWT 共用 ID。拒绝重复键、显式 null 和不规范的空字段。签名核验另用 `verify_footprint_jwt`，调用方须提供可信的 DID 公钥。签名只确认署名。互操作向量见 WebSDK 的 `tests/footprint_object_vectors.json`。

@@ -1656,3 +1656,18 @@ fn test_recursive_pin_on_feed_object_protects_the_wrapped_record_and_its_images(
     assert_expand(&db, &image, 0, false, ItemState::Present);
     assert_eq!(chunk_candidates(&db, 0), vec![chunk.to_string()]);
 }
+
+#[test]
+fn footprint_pin_expands_stamp_and_attachments() {
+    let db = test_db();
+    let stamp = format!("cyfile:{}", "a".repeat(64));
+    let audio = format!("cyfile:{}", "b".repeat(64));
+    let value = serde_json::json!({"v":1,"actor":"did:bns:a","visit_id":"0".repeat(32),
+        "kind":"checkin","occurred_at_ms":0,"place":{"name":"A"},
+        "stamp":stamp,"attachments":[stamp,audio]});
+    let (id, body) = ndn_lib::try_build_named_object_by_json("cyfoot", &value).unwrap();
+    db.set_object(&id, "cyfoot", &body).unwrap();
+    db.pin(&id, "user", PinScope::Recursive, None).unwrap();
+    let held: HashSet<_> = drain_outbox(&db).into_iter().map(|e| e.msg.referee.to_string()).collect();
+    assert_eq!(held, HashSet::from([stamp, audio]));
+}

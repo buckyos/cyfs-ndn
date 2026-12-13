@@ -9,6 +9,9 @@ mod cyfs_dispatch;
 pub use cyfs_dispatch::*;
 mod dirobj;
 mod eventobj;
+mod footprintobj;
+#[cfg(test)]
+mod footprint_tests;
 mod feedobj;
 mod fileobj;
 mod hash;
@@ -33,6 +36,7 @@ pub use content_safety::*;
 pub use cyfs_http::*;
 pub use dirobj::*;
 pub use eventobj::*;
+pub use footprintobj::*;
 pub use feedobj::*;
 pub use fileobj::*;
 pub use hash::*;
@@ -369,6 +373,7 @@ pub enum KnownStandardObject {
     Product(ProductObject, String),
     Order(OrderObject, String),
     Event(EventObject, String),
+    Footprint(FootprintObject, String),
     Mail(MailObject, String),
 }
 
@@ -440,6 +445,7 @@ impl KnownStandardObject {
             OBJ_TYPE_PRODUCT => Ok(KnownStandardObject::Product(parse_known(obj_type, obj_data)?, obj_data.to_string())),
             OBJ_TYPE_ORDER => Ok(KnownStandardObject::Order(parse_known(obj_type, obj_data)?, obj_data.to_string())),
             OBJ_TYPE_EVENT => Ok(KnownStandardObject::Event(parse_known(obj_type, obj_data)?, obj_data.to_string())),
+            OBJ_TYPE_FOOTPRINT => Ok(Self::Footprint(FootprintObject::from_obj_data_checked(obj_id, obj_data)?, obj_data.to_string())),
             OBJ_TYPE_MAIL => Ok(KnownStandardObject::Mail(parse_known(obj_type, obj_data)?, obj_data.to_string())),
             _ => {
                 return Err(NdnError::InvalidParam(format!(
@@ -495,6 +501,7 @@ impl KnownStandardObject {
             KnownStandardObject::Product(obj, _) => Ok(obj.child_objs().into_iter().map(|id| (id, None)).collect()),
             KnownStandardObject::Order(obj, _) => Ok(obj.child_objs().into_iter().map(|id| (id, None)).collect()),
             KnownStandardObject::Event(obj, _) => Ok(obj.child_objs().into_iter().map(|id| (id, None)).collect()),
+            Self::Footprint(obj, _) => Ok(obj.child_objs().into_iter().map(|id| (id, None)).collect()),
             KnownStandardObject::Mail(obj, _) => Ok(obj.child_objs().into_iter().map(|id| (id, None)).collect()),
         }
     }

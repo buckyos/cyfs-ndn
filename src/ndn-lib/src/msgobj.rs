@@ -668,7 +668,7 @@ impl NamedObject for ReceiptObj {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{build_named_object_by_json, build_named_object_by_jwt};
     use base64::Engine;
@@ -1545,7 +1545,7 @@ mod tests {
     const TEST_PRIVATE_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJBRONAzbwpIOwm0ugIQNyZJrDXxZF7HoPWAZesMedOr\n-----END PRIVATE KEY-----\n";
     const TEST_PUBLIC_KEY_X: &str = "T4Quc1L6Ogu4N2tTKOvneV1yYnBcmhP89B_RsuFsJZ8";
 
-    fn test_keys() -> (EncodingKey, DecodingKey) {
+    pub(crate) fn test_keys() -> (EncodingKey, DecodingKey) {
         let private_key = EncodingKey::from_ed_pem(TEST_PRIVATE_KEY_PEM.as_bytes()).unwrap();
         let jwk: jsonwebtoken::jwk::Jwk = serde_json::from_value(json!({
             "kty": "OKP",
