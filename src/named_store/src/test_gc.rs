@@ -1671,3 +1671,40 @@ fn footprint_pin_expands_stamp_and_attachments() {
     let held: HashSet<_> = drain_outbox(&db).into_iter().map(|e| e.msg.referee.to_string()).collect();
     assert_eq!(held, HashSet::from([stamp, audio]));
 }
+
+#[test]
+fn footprint_feed_retains_files_after_the_workspace_releases_its_copy() {
+    let db = test_db();
+    let chunk = completed_chunk(&db, "visit-audio", 2048, 3 * 86400);
+    let file = serde_json::from_str(&make_file_json(&chunk.to_obj_id())).unwrap();
+    let (audio, body) = ndn_lib::try_build_named_object_by_json("cyfile", &file).unwrap();
+    db.set_object(&audio, "cyfile", &body).unwrap();
+    let foot = serde_json::json!({
+        "v":1, "actor":"did:bns:a", "visit_id":"0".repeat(32), "kind":"checkin", "occurred_at_ms":0,
+        "place":{"name":"A"}, "origin":{"app_id":"aiworkspace","workspace_id":"trip"}, "attachments":[audio.to_string()]
+    });
+    let (foot, foot_id) = ndn_lib::FootprintObject::from_json_value_checked(foot).unwrap();
+    let (_, body) = ndn_lib::NamedObject::gen_obj_id(&foot);
+    db.set_object(&foot_id, "cyfoot", &body).unwrap();
+    db.pin(&foot_id, "workspace", PinScope::Recursive, None).unwrap();
+    drain_outbox(&db);
+
+    let feed = serde_json::json!({
+        "kind":"post", "publisher":"did:bns:a", "iat":1,
+        "content":{"type":"footprint"}, "wraps":foot_id.to_string()
+    });
+    let (feed, feed_id) = ndn_lib::FeedObject::from_json_value_checked(feed).unwrap();
+    let (_, body) = ndn_lib::NamedObject::gen_obj_id(&feed);
+    db.set_object(&feed_id, "cyfeed", &body).unwrap();
+    db.pin(&feed_id, "home", PinScope::Recursive, None).unwrap();
+    drain_outbox(&db);
+    db.unpin(&foot_id, "workspace").unwrap();
+    drain_outbox(&db);
+    assert_expand(&db, &foot_id, 1, true, ItemState::Present);
+    assert_expand(&db, &audio, 1, true, ItemState::Present);
+    assert!(chunk_candidates(&db, 0).is_empty());
+
+    db.unpin(&feed_id, "home").unwrap();
+    drain_outbox(&db);
+    assert_eq!(chunk_candidates(&db, 0), vec![chunk.to_string()]);
+}

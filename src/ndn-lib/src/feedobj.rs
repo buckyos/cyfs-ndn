@@ -12,7 +12,7 @@
 
 use crate::{
     try_build_named_object_by_json, NamedObject, NdnError, NdnResult, ObjId, OBJ_TYPE_DIR,
-    OBJ_TYPE_FILE,
+    OBJ_TYPE_FILE, OBJ_TYPE_FOOTPRINT,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -125,6 +125,7 @@ pub enum FeedContentType {
     Product,
     Order,
     Event,
+    Footprint,
     Email,
     Unknown(String),
 }
@@ -142,6 +143,7 @@ impl FeedContentType {
             Self::Product => "product",
             Self::Order => "order",
             Self::Event => "event",
+            Self::Footprint => "footprint",
             Self::Email => "email",
             Self::Unknown(value) => value.as_str(),
         }
@@ -158,6 +160,7 @@ impl FeedContentType {
             Self::Product => Some(&[None, Some(OBJ_TYPE_PRODUCT)]),
             Self::Order => Some(&[Some(OBJ_TYPE_ORDER)]),
             Self::Event => Some(&[Some(OBJ_TYPE_EVENT)]),
+            Self::Footprint => Some(&[Some(OBJ_TYPE_FOOTPRINT)]),
             Self::Email => Some(&[Some(OBJ_TYPE_MAIL)]),
             Self::Article => Some(&[None, Some(OBJ_TYPE_FILE), Some(OBJ_TYPE_DIR)]),
             _ => None,
@@ -178,6 +181,7 @@ impl From<&str> for FeedContentType {
             "product" => Self::Product,
             "order" => Self::Order,
             "event" => Self::Event,
+            "footprint" => Self::Footprint,
             "email" => Self::Email,
             other => Self::Unknown(other.to_string()),
         }
@@ -198,7 +202,7 @@ impl<'de> Deserialize<'de> for FeedContentType {
 }
 
 /// The ObjTypes of the noun objects a FeedObject announces.
-pub const FEED_NOUN_TYPES: [&str; 4] = [OBJ_TYPE_PRODUCT, OBJ_TYPE_ORDER, OBJ_TYPE_EVENT, OBJ_TYPE_MAIL];
+pub const FEED_NOUN_TYPES: [&str; 5] = [OBJ_TYPE_PRODUCT, OBJ_TYPE_ORDER, OBJ_TYPE_EVENT, OBJ_TYPE_MAIL, OBJ_TYPE_FOOTPRINT];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedMediaPart {

@@ -48,7 +48,8 @@ fn examples() -> Vec<(Value, &'static str)> {
             "cyfoot:7cbf56e2909136be546d3f6ee8a25d13dbd2a5d2f3a314b8584b89cbb03460b5",
         ),
         (
-            json!({"v":1,"actor":"did:bns:a","visit_id":"f".repeat(32),"kind":"leave","occurred_at_ms":0,"place":{"address":"A"},"x_test":{"a":1}}),
+            json!({"v":1,"actor":"did:bns:a","visit_id":"f".repeat(32),"kind":"leave","occurred_at_ms":0,"place":{"address":"A"},"x_test":{"a":1},
+                   "origin":{"url":"https://aiws-trip.example/trip/day?id=day&block=passport&record=r1","app_id":"aiworkspace","workspace_id":"trip","source_id":"visits","record_id":"r1"}}),
             "",
         ),
     ]
@@ -57,7 +58,11 @@ fn examples() -> Vec<(Value, &'static str)> {
 fn footprint_vectors() {
     let mut valid = vec![];
     let mut invalid = vec![];
-    for (input, expected) in examples() {
+    let mut inputs = examples();
+    let mut web = inputs[2].0.clone();
+    web["origin"] = json!({"url":"https://example.org/trips/42?day=2#visit-7"});
+    inputs.push((web, ""));
+    for (input, expected) in inputs {
         let (obj, id) = FootprintObject::from_json_value_checked(input.clone()).unwrap();
         let (_, canonical) = try_build_named_object_by_json("cyfoot", &input).unwrap();
         if !expected.is_empty() {
@@ -98,6 +103,18 @@ fn footprint_vectors() {
         ),
         ("visit", json!({"visit_id":"F".repeat(32)})),
         ("actor", json!({"actor":"did:bns:a#b"})),
+        ("origin_no_locator", json!({"origin":{"workspace_id":"ws"}})),
+        ("origin_empty", json!({"origin":{}})),
+        ("origin_relative_url", json!({"origin":{"app_id":"maps","url":"/trip/1"}})),
+        ("origin_bad_scheme", json!({"origin":{"url":"javascript:alert(1)"}})),
+        ("origin_bad_authority", json!({"origin":{"url":"https:///trip"}})),
+        ("origin_credentials", json!({"origin":{"url":"https://user:pass@example.org/"}})),
+        ("origin_spaces", json!({"origin":{"url":"https://example.org/a b"}})),
+        ("origin_long_url", json!({"origin":{"url":format!("https://example.org/{}", "a".repeat(2048))}})),
+        ("origin_blank", json!({"origin":{"app_id":" "}})),
+        ("origin_null", json!({"origin":{"app_id":"maps","record_id":null}})),
+        ("origin_long", json!({"origin":{"app_id":"maps","source_id":"a".repeat(257)}})),
+        ("origin_extra", json!({"origin":{"app_id":"maps","other":"x"}})),
         ("empty", json!({"note":""})),
         ("kind", json!({"kind":"other"})),
         ("url", json!({"stamp":"https://example.org"})),
@@ -128,6 +145,17 @@ fn footprint_vectors() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn origin_changes_the_object_but_not_the_visit() {
+    let (mut v, _) = examples().remove(0);
+    let (a, first) = FootprintObject::from_json_value_checked(v.clone()).unwrap();
+    v["origin"] = json!({"app_id":"maps"});
+    let (b, second) = FootprintObject::from_json_value_checked(v).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(a.identity_key(), b.identity_key());
+    assert_eq!(a.child_objs(), b.child_objs());
 }
 
 #[test]

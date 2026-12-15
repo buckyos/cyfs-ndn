@@ -16,9 +16,26 @@ pub enum FootprintKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FootprintOrigin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FootprintObject {
     pub v: u8,
     pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<FootprintOrigin>,
     pub visit_id: String,
     pub kind: FootprintKind,
     pub occurred_at_ms: u64,
@@ -42,6 +59,7 @@ pub struct FootprintObject {
 pub const FOOTPRINT_OBJECT_RESERVED_KEYS: &[&str] = &[
     "v",
     "actor",
+    "origin",
     "visit_id",
     "kind",
     "occurred_at_ms",
@@ -160,6 +178,27 @@ impl FootprintObject {
             return Err(invalid("unsupported footprint version"));
         }
         check_did(&self.actor)?;
+        if let Some(origin) = &self.origin {
+            if let Some(url) = &origin.url {
+                check_url("origin.url", url)?;
+                let (scheme, rest) = url.split_once("://").unwrap_or_default();
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+                if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                    || authority.is_empty()
+                    || authority.contains('@')
+                    || url.contains('\\')
+                    || url.contains(char::is_whitespace)
+                {
+                    return Err(invalid("origin.url must be an absolute HTTP(S) URL without credentials"));
+                }
+            } else if origin.app_id.is_none() {
+                return Err(invalid("origin requires url or app_id"));
+            }
+            check_opt_line("origin.app_id", &origin.app_id, 256)?;
+            check_opt_line("origin.workspace_id", &origin.workspace_id, 256)?;
+            check_opt_line("origin.source_id", &origin.source_id, 256)?;
+            check_opt_line("origin.record_id", &origin.record_id, 256)?;
+        }
         if self.visit_id.len() != 32
             || !self
                 .visit_id

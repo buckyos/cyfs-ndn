@@ -1019,7 +1019,7 @@ pub struct FeedSource {
 - **开放**：`content.type`、`source.kind`、`source.section`、`references[].relation`、`publication_category`。它们是标签：不认识的值原样保留、照常收下，显示时用 `content` 的标题、摘要、封面；认识的值才有对应的校验。加一种名词，只是给这几个值域多一个值，老的接收方照样收、照样显示。同 MsgObject 不认识的 `rel`（§16.3）。
 - **不认识的顶层字段进 `meta`、原样保留**：老的接收方收下带新字段的对象，再序列化出来 ObjId 不变，转发出去仍是同一个对象。嵌套结构里不认识的字段不保留，这样的对象不是 canonical 的，会被拒绝。
 
-已知的 `content.type`：`files`、`text`、`image`、`video`、`audio`、`article`、`link`、`product`、`order`、`event`、`email`。`product` 两用：不包裹对象的是卖家自己发的商品卡片，`wraps` 一个 `cyprod` 的是抓到的商品。
+已知的 `content.type`：`files`、`text`、`image`、`video`、`audio`、`article`、`link`、`product`、`order`、`event`、`email`、`footprint`。`product` 两用：不包裹对象的是卖家自己发的商品卡片，`wraps` 一个 `cyprod` 的是抓到的商品。
 
 已知的 `source.section`（Agent 浏览器的抓取用，见 buckyos `notepads/agent-browser-capture-objects-todo.md` §3.2）：`page`、`search`、`cart`、`wishlist`、`orders`、`calendar`、`listing`、`inbox`、`sent`。
 
@@ -1058,7 +1058,7 @@ pub struct FeedSource {
 `FeedObject::validate()` 检查 §18.3 的规则，并且：
 
 - 有 `act` 就必须有 `source` 和 `wraps`；`changed`、`removed` 必须有 `base_on`。`source.section` 只能和 `act` 一起出现。
-- `content.type` 是已知值时，`wraps` 的 ObjType 要对应：`product` ↔ `cyprod` 或不包裹（卖家卡片），`order` ↔ `cyorder`，`event` ↔ `cyevent`，`email` ↔ `cymail`，`article` ↔ `cyfile` / `cydir` 或不包裹；其它已知值不能包裹这四种名词。不认识的 `content.type` 不查。
+- `content.type` 是已知值时，`wraps` 的 ObjType 要对应：`product` ↔ `cyprod` 或不包裹（卖家卡片），`order` ↔ `cyorder`，`event` ↔ `cyevent`，`email` ↔ `cymail`，`footprint` ↔ `cyfoot`，`article` ↔ `cyfile` / `cydir` 或不包裹；其它已知值不能包裹这五种名词。不认识的 `content.type` 不查。
 - 评论：`text` 恰有一个 `relation: comment_on` 的引用并带正文；`like` / `dislike` / `bookmark` 恰有一个 `comment_on`、不包裹；`repost` 包裹目标；`quote` 包裹目标并带正文。`post` 要么有 `content`，要么有 `wraps`。
 
 `FeedObject::from_json_value_checked(value)` 同 MsgObject：先拒绝浮点数和封闭值域里不认识的值，再反序列化、校验，并确认重新序列化后的 ObjId 与收到的 JSON 一致（拒绝 `null`、空数组、`"mentions":{"dids":[]}` 等非 canonical 写法），返回由收到的 JSON 计算的 ObjId。
@@ -1468,13 +1468,15 @@ pub struct PackageMeta {
 
 ## 27. FootprintObject（`cyfoot`）
 
-一个对象只记录一个人对一次到达、离开或到访的陈述。举例说明最小正文。
+一个对象只记录一个人对一次到达、离开或到访的陈述。发表时用 `content.type = "footprint"` 的 FeedObject 包裹该对象，`wraps` 指向具体版本。下例是最小正文。
 
 ```json
 {"v":1,"actor":"did:bns:alice","visit_id":"b7c3e1d8426f4a59941763bc0a5d128f","kind":"arrive","occurred_at_ms":1774658400000,"place":{"name":"樱花园"}}
 ```
 
 - `actor` 是本人 DID。`visit_id` 为安全随机的 16 字节小写十六进制串。一次访问用 `arrive` 和 `leave` 共用标识与地点快照，或只用一个独立的 `checkin`。再次到访另取标识。
+- 可选的 `origin` 记录足迹最初的创建页或创建应用。`url` 和 `app_id` 至少填写一项，也可同时填写。普通网页只需提供 `{"origin":{"url":"https://travel.example/trips/42#visit-7"}}`。`url` 是最长 2048 个字符的 HTTP(S) 绝对网址，须有主机名，不含用户凭据、空白、控制字符或反斜杠。查询参数和片段原样保存，创建方应避免写入临时令牌或带有访问权限的分享链接。
+- `app_id`、`workspace_id`、`source_id`、`record_id` 分别标识应用、工作区、来源表和记录。各标识为 1 到 256 个字符的单行字符串，不带首尾空白或控制字符。`origin` 拒绝其他键。来源参与对象摘要，不参与身份键、配对、授权或子项遍历。导入保留原值。来源声明不能证明应用身份，打开网页仍须遵守目标站点的访问控制。
 - `occurred_at_ms` 为 0 到 253402300799999 的 UTC Unix 毫秒整数。`tz` 可记录当地时区。`place` 至少给出名称或地址。`geo` 中经纬度最多六位小数，其他测量值最多一位，精度半径非负。
 - 可选 `companions` 最多 20 人，每项提供 `name` 和可选 DID。DID 互异并排除本人。`title` 最多 300 字符，`note` 最多 1000 字符。`stamp` 和至多九项互异有序的 `attachments` 只接受 `cyfile`。章可以同时出现在附件中。
 - 正文按 RFC 8785 编码，最多 64 KiB。对象 ID 为 `cyfoot:` 加正文 SHA-256 小写十六进制。未知字段只接受顶层 `x_*` 扩展，扩展参与摘要，不参与授权、子项遍历和配对。身份键为 `footprint:` 加规范数组 `["cyfoot", actor, visit_id, kind]` 的 SHA-256 小写十六进制。
