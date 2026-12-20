@@ -204,15 +204,13 @@ pub struct Base32Codec {}
 
 impl Base32Codec {
     pub fn to_base32(obj_hash: &[u8]) -> String {
-        base32::encode(base32::Alphabet::Rfc4648Lower { padding: false }, obj_hash)
+        base32::RFC4648_LOWER_NOPAD.encode(obj_hash)
     }
 
     pub fn from_base32(base32_str: &str) -> NdnResult<Vec<u8>> {
-        base32::decode(
-            base32::Alphabet::Rfc4648Lower { padding: false },
-            base32_str,
-        )
-        .ok_or_else(|| NdnError::InvalidId(format!("decode base32 failed:{}", base32_str)))
+        base32::RFC4648_LOWER_NOPAD
+            .decode(base32_str)
+            .map_err(|e| NdnError::InvalidId(format!("decode base32 failed:{}: {}", base32_str, e)))
     }
 }
 
@@ -532,6 +530,30 @@ mod tests {
             obj_path4,
             Some("/abc/sha256:0203040506/def/test.txt".to_string())
         );
+    }
+
+    #[test]
+    fn test_obj_id_rejects_noncanonical_base32() {
+        // "sha256:" + 4 bytes = 88 bits in 18 symbols, so the last symbol has 2 unused bits.
+        let encoded = ObjId::new("sha256:02030405").unwrap().to_base32();
+        assert_eq!(encoded, "onugcmrvgy5aeayeau");
+        assert_eq!(ObjId::new(&encoded).unwrap().to_string(), "sha256:02030405");
+
+        let rejected = [
+            // Nonzero unused bits: a second spelling of the same id.
+            "onugcmrvgy5aeayeav".to_string(),
+            // 19 symbols: no byte sequence encodes to this length.
+            format!("{}a", encoded),
+            encoded.to_uppercase(),
+            format!("{}======", encoded),
+        ];
+        for id in rejected {
+            assert!(
+                matches!(ObjId::new(&id), Err(NdnError::InvalidId(_))),
+                "accepted {}",
+                id
+            );
+        }
     }
 
     #[test]

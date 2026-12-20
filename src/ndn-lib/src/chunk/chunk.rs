@@ -345,10 +345,7 @@ impl ChunkId {
         vec_result.push(b':');
         vec_result.extend_from_slice(&self.hash_result);
 
-        base32::encode(
-            base32::Alphabet::Rfc4648Lower { padding: false },
-            &vec_result,
-        )
+        base32::RFC4648_LOWER_NOPAD.encode(&vec_result)
     }
 
     pub fn to_did_string(&self) -> String {
