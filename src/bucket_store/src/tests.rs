@@ -706,8 +706,42 @@ async fn data_plane_put_get_range_head_304() {
         e.store.put_bytes(&id, &c, "img/logo.png", bytes::Bytes::from_static(b"other"), &cond).await,
         Err(BucketError::PreconditionFailed(_))
     ));
-    let err = crate::http::error_response(&BucketError::NoSuchKey("x".into()));
-    assert_eq!(err.status(), 404);
+    // Several errors share a status; HEAD tells them apart by the header.
+    for (e, code) in [
+        (BucketError::BucketNotFound("x".into()), "bucket_not_found"),
+        (BucketError::NoSuchKey("x".into()), "no_such_key"),
+        (BucketError::ContentEvicted("x".into()), "content_evicted"),
+        (BucketError::OriginUnavailable("x".into()), "origin_unavailable"),
+    ] {
+        let err = crate::http::error_response(&e);
+        assert_eq!(err.status(), 404);
+        assert_eq!(err.headers()["x-bucky-error-code"], code);
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes(err).await).unwrap();
+        assert_eq!(body["error"], code);
+    }
+}
+
+#[tokio::test]
+async fn head_names_the_same_error_as_get_when_the_content_is_gone() {
+    let e = env().await;
+    let (file, root) = store_bytes(e.store.ndm(), "image", b"picture", Some("image/jpeg")).await.unwrap();
+    let origin = Origin { author: "did:web:alice.example.com".into(), source: "https://alice.example.com/home/alice".into(), collected_at: 1, proof: None };
+    let mut bound = vec![];
+    for (policy, code) in [("ambient", "origin_unavailable"), ("cache", "content_evicted")] {
+        let id = user_bucket("feed", "bob", policy);
+        e.store.ensure_bucket(&id, &decl("data", policy, serde_json::json!({}))).unwrap();
+        let bob = caller("bob", "feed", &[(&id, RW)]);
+        e.store.put(&id, &bob, PutRequest { origin: Some(origin.clone()), ..put("a", &root.to_string()) }).await.unwrap();
+        bound.push((e.store.open_for_read(&id, &bob, "a", None).await.unwrap(), code));
+    }
+    // The descriptor stays, the bytes are gone.
+    e.store.ndm().remove_chunk(&ndn_lib::ChunkId::new(&file.content).unwrap()).await.unwrap();
+    for ((bucket, b), code) in &bound {
+        for head in [true, false] {
+            let r = e.store.serve_read(bucket, b, &HeaderMap::new(), head).await;
+            assert_eq!((r.status().as_u16(), r.headers()["x-bucky-error-code"].to_str().unwrap()), (404, *code));
+        }
+    }
 }
 
 #[tokio::test]

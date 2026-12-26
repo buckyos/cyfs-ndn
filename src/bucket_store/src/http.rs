@@ -27,6 +27,8 @@ pub const OBJECT_CONTENT_TYPE: &str = "application/cyfs+json";
 /// Stored and returned verbatim (S3 semantics, §5.6).
 const PASS_HEADERS: [&str; 5] = ["cache-control", "expires", "content-disposition", "content-language", "content-encoding"];
 const META_PREFIX: &str = "x-bucky-meta-";
+/// The error code of the body, for HEAD: its response has none.
+pub const ERROR_CODE_HEADER: &str = "x-bucky-error-code";
 
 pub(crate) fn body(bytes: impl Into<Bytes>) -> HttpBody {
     Full::new(bytes.into()).map_err(|never| match never {}).boxed()
@@ -45,7 +47,9 @@ pub fn error_response(e: &BucketError) -> Response<HttpBody> {
     if let Some(data) = e.data() {
         v["data"] = data;
     }
-    json_response(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), &v)
+    let mut r = json_response(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), &v);
+    r.headers_mut().insert(ERROR_CODE_HEADER, HeaderValue::from_static(e.code()));
+    r
 }
 
 pub fn http_date(ms: i64) -> String {
@@ -274,7 +278,7 @@ impl BucketStore {
             set(r.headers_mut(), header::CONTENT_RANGE, &format!("bytes {s}-{e}/{len}"));
         }
         set(r.headers_mut(), header::CONTENT_LENGTH, &count.to_string());
-        if head || count == 0 {
+        if count == 0 {
             return Ok(r);
         }
         let content = ObjId::new(&file.content).map_err(store_err)?;
@@ -283,7 +287,11 @@ impl BucketStore {
         } else {
             self.ndm.open_chunk_reader(&ChunkId::from_obj_id(&content), start).await
         };
+        // HEAD opens the content too: it must not answer 200 for bytes that are gone.
         let Ok((reader, _)) = opened else { return Err(self.missing(bucket, b).await) };
+        if head {
+            return Ok(r);
+        }
         *r.body_mut() = named_store::chunk_reader_to_body(reader, count);
         Ok(r)
     }

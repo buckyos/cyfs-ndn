@@ -371,11 +371,12 @@ manifest 保存桶的 kind / data_policy、创建时间和各条绑定的 key、
 
 | 能力 | 当前行为 |
 | --- | --- |
-| GET / HEAD | FileObject 流式返回字节；非 FileObject 返回对象正文，cydir 不在这里展开为文件树 |
+| GET / HEAD | FileObject 流式返回字节；非 FileObject 返回对象正文，cydir 不在这里展开为文件树。HEAD 也会打开内容，正文已不在时和 GET 报同样的错误 |
 | Range | FileObject 字节读取支持单段 `bytes=a-b`、`a-`、`-n`；多段请求返回完整正文，非法范围返回 416 |
 | 条件读取 | If-None-Match 命中返回 304；原生 ETag 为带引号的 ObjId |
 | PUT | `put_bytes` 只接受 data 桶，整次请求最多 32 MiB；先写 FileObject，再走可信上传绑定路径 |
 | 响应元数据 | ETag、Last-Modified、x-bucky-version、x-bucky-obj-id、x-bucky-meta-* |
+| 错误 | JSON 正文 `{error, message, data?}`；`x-bucky-error-code` 与正文的 `error` 相同，没有正文的 HEAD 靠它区分同为 404 的 `bucket_not_found`、`no_such_key`、`content_evicted`、`origin_unavailable` |
 
 PUT 支持 Content-Type、`x-bucky-meta-*`、`x-bucky-tags` JSON、`x-bucky-origin` JSON、If-Match、If-None-Match、`x-bucky-if-version`。删除 TTL 使用 `x-bucky-expires-at`（毫秒整数或 RFC 3339）；HTTP `Expires` 只作为缓存头保存和回传。Cache-Control、Content-Disposition、Content-Language、Content-Encoding 同样透传。
 
