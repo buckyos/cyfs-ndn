@@ -44,8 +44,8 @@ AI 派生元数据、多维权限（含"能否进 AI 管线"）。这五条假�
 | 上传 | `PUT`，无查重、断点靠非标准 Range PUT | `probe(hash)` 秒传 → tus 续传 → `commit`；天然去重 |
 | 下载 | `GET`，只能信 TLS + 服务器 | Range GET + mtree path proof，可多源并发、可走 CDN |
 | 复制 / 快照 | 路径资源的 `COPY`，是否复用底层数据由实现决定 | COPY 创建独立副本：native FS 复制或 CYFS 对象复用 + COW（§5.3）；`bind_ref` 建引用，`publish_dir` 生成快照 |
-| 并发 | `LOCK` 独占写锁（实现普遍形同虚设） | file lease（fencing seq）+ Container `revision` CAS + 主动 recall |
-| 变更通知 | 无（轮询） | `watch` SSE：`container_changed(ref,revision)` / `meta_changed` / `lease_recall` |
+| 并发 | `LOCK` 独占写锁（实现普遍形同虚设） | file lease（fencing seq）+ Container `revision` CAS，可选主动 recall |
+| 变更通知 | 无（轮询） | 可选 `watch.sse`，用于提示客户端提前核对状态（§5.6） |
 | 聚合视图 | 无；用 `BIND` 会造成"文件被复制"的错觉 | `View` / `Collection` 是一等 Container，可被 DFS Entry 引用；成员仍携带真实 `canonical_path` |
 | 搜索 | DASL（RFC 5323），几乎无人实现，无法表达语义召回 | `search` 一等 op，返回 `match_source` + `explain` + 统一游标 |
 | 权限 | ACL(RFC 3744)，只有 CRUD 维度 | 多维 policy（含 `index` / `ai_process` / `publish`）+ 可离线验证的 cap token |
@@ -119,11 +119,10 @@ pNFS layout、attribute bitmap），NFSP 在这些点上直接借鉴；但它们
 | 命名空间（fs_meta） | 可变、强一致、小消息、延迟敏感 | 控制面 `POST /nfs/v1/*` |
 | 对象（named_store） | 不可变、内容寻址、带宽敏感、无限可缓存 | 数据面裸 URL，复用 NDM/CYFS 既有入口 |
 | 写缓冲（file_buffer） | 可变、易失、单写者 | 上传面，复用 tus |
-| **通知 / 撤销**（新增） | 服务端 → 客户端 push | `GET /nfs/v1/watch`（SSE） |
+| **通知 / 撤销**（可选） | 服务端 → 客户端 push | `GET /nfs/v1/watch`（SSE） |
 
-第四平面是当前架构缺失的。没有它，客户端不敢缓存 Container，opaque `revision` 只能做冲突检测
-而不能做缓存失效，
-多标签页 / 多设备之间的"上传后别处看不到"只能靠轮询解决。
+客户端通过授权回读核对缓存。第四平面可以缩短多标签页、多设备之间看到变化的时间。
+服务端始终在操作时检查权限和租约，即使客户端漏收通知也要生效。
 
 ### 3.1.1 Node / Entry / Binding：严格存储树 + 可成环导航图
 
@@ -289,7 +288,7 @@ PRD 9.4 有一条强约束：**Topic 不能让用户觉得文件被复制了**�
   "view_id": "topic/2026-hokkaido",
   "origin": "auto" | "manual" | "merged",
   "title": "北海道之行",
-  "revision": "view-17",             // opaque 相等性令牌；变化时推 container_changed
+  "revision": "view-17",             // opaque 相等性令牌，可配合 container_changed 提示刷新
   "stale": false,
   "groups": [                        // 最多 3 层（PRD 硬约束），由服务端决定分组维度
     { "entry_ref":"ve_group_1", "by": "source", "label": "来自 Alice", "count": 34,
@@ -410,7 +409,7 @@ GET /nfs/v1/repr/{obj_id}/{profile}?context={原对象逻辑路径}
 |---|---|---|
 | 控制面 | `POST /nfs/v1/{method}`，JSON in/out | 所有元数据操作 |
 | 批量 | `POST /nfs/v1/batch` | COMPOUND-lite，见 §4.3 |
-| 通知面 | `GET /nfs/v1/watch` | SSE（`text/event-stream`） |
+| 通知面（可选） | `GET /nfs/v1/watch` | 仅协商到 `watch.sse` 时使用 SSE（`text/event-stream`） |
 | 数据面（读） | `GET /ndn/{obj_id}[?hint={hint}]`、`GET /nfs/v1/repr/{obj_id}/{profile}?context={path}` | 裸 URL，支持 Range，可直接用于 `<img>/<video>` 和 ffmpeg；`hint` 带授权根路径和令牌，`context` 是 repr 的鉴权上下文（通常是 DFS 原始路径，§7.3.1） |
 | 上传查缺 | `POST /nfs/v1/probe` | 批量 `FindMissingBlobs`，秒传的前提 |
 | 数据面（写） | 复用 `POST /ndm/v1/uploads`（tus 1.0.0） | 见 §5.3 |
@@ -477,6 +476,8 @@ File Browser 打开一个目录 = 1 次请求拿到列表 + 首屏缩略图引�
    { "version": "nfsp/0", "features": [...交集...], "limits": { "max_batch": 64, "max_list": 1000 },
      "realms": [ {"id":"dfs","writable":true}, {"id":"dev:node-a","writable":false} ] }
    ```
+   `watch.sse` 是可选能力。若本次 `hello` 响应的 `features` 中没有它，服务端不返回
+   `watch_token`，客户端不连接 `/nfs/v1/watch`，也不重试。重建会话后按新的协商结果处理。
 2. **请求级扩展记录**：`ext: [{id, critical, payload}]`。未知且 `critical` → 拒绝并返回
    `UNSUPPORTED_EXT`；未知且非 critical → 忽略。语义同 X.509 critical extension / QUIC transport parameter。
    比 NFSv4 的全局 attribute bit 注册表更易演进，也比 WebDAV 自定义 XML 命名空间（无 must-understand 语义）安全。
@@ -531,8 +532,8 @@ Live 结果统一返回 `LiveRef`，无论 locator 来自 DFS、View URI 还是 
   "locations":[{"url":"collection://reading-list","via":"direct"}] }
 ```
 
-路径/URI 只负责首次得到 Ref。后续 `stat`、`list`、watch、Meta、绑定等操作必须传 Ref；
-客户端不得把 path 持久化为资源身份。
+路径/URI 只负责首次得到 Ref。后续 `stat`、`list`、Meta、绑定等操作必须传 Ref。
+按容器订阅时使用该 Ref 的 `list` 返回的 `watch_token`。客户端不得把 path 持久化为资源身份。
 
 #### 压缩包成员的地址（实现扩展，buckyos nfs_server）
 
@@ -575,7 +576,7 @@ NFSP 必须定死：**默认跟随（`sym_limit=40`），`follow_symlink:false` 
   ],
   "next_cursor": "c_8f21...", "base_obj_id": "sha256:...",
   "mount_mode": "overlay", "truncated": false, "conflicts": [],
-  "watch_token": "w_92ab" }
+  "watch_token": "w_92ab" }  // 仅协商到 watch.sse 时可返回
 ```
 
 关键约束：
@@ -593,8 +594,8 @@ NFSP 必须定死：**默认跟随（`sym_limit=40`），`follow_symlink:false` 
   Collection 的 `manual` 按显式 order + `entry_ref` 排序；同名成员合法，不能用 name 作为唯一游标键。
 - Overlay 合并、View 查询展开、Collection target 批量补全都在服务端完成，客户端不得对每个 Entry
   再发一次 `stat`。DFS native entry 与 virtual binding 同名冲突时不得静默覆盖，必须在
-  `conflicts[]` 中返回并触发 `container_changed` / `resync`。
-- `watch_token` 让客户端可以只订阅当前打开的几个 Container（对应 PRD 的多标签页）。
+  `conflicts[]` 中返回。启用通知时可另发 `container_changed` / `resync`。
+- `watch_token` 用于筛选单个 Container 的提示，不承诺递归监听子目录，也不授予读权。
 
 **【现状】** 当前 FUSE 侧用 `start_list / list_next / stop_list` 三段式有状态列举
 （见 [fuse_behavior.md](../src/fs_daemon/fuse_behavior.md)），服务端要维护会话状态。
@@ -859,6 +860,15 @@ grant { "args": { "subtree": {"realm":"dfs","path":"/home/public/trip"},
 
 ### 5.6 通知（watch）
 
+**Watch 是 NFSP 的可选能力。以本机文件系统（OS FS）为后端的过渡实现不开启 `watch.sse`。** 其他进程可以直接改文件，两次扫描之间的操作可能完全不可见。
+客户端在打开、刷新或恢复前台时按需重新列目录，写入成功后主动刷新受影响的列表。需要持续跟踪时定期核对，
+不能靠父目录的 `revision` 相等推断整棵树未变。
+
+**【现状】** 截至 2026-12-25，BuckyOS 的 [nfs_server](../../buckyos/src/frame/nfs_server/src/types.rs)
+仍在普通文件系统后端声明 `watch.sse`，关闭顺序见[服务端设计 §6](../../buckyos/product/bucky_file/nfs_server.md#6-watch-通知面)。
+
+以下示例仅适用于已协商该能力的会话。按目录订阅时，若目标容器未返回 `watch_token`，客户端不能改为无过滤订阅。
+
 ```
 GET /nfs/v1/watch?session=...&tokens=w_92ab,w_31cd
 Accept: text/event-stream
@@ -879,20 +889,20 @@ event: policy_changed
 data: {"path":"cyfs:///home/private","dims":["index.semantic"]}
 ```
 
-这是 File Browser 从"能用"到"好用"的分水岭：
+通知可以合并、重复、丢失或乱序。服务端按当前权限过滤投递。客户端收到 `container_changed` 或
+`meta_changed` 后按需回读，FUSE 也可提前使对应缓存失效。`hint` 只帮助决定刷新范围，不能用来重放增删改名。
+断线重连后或收到 `resync` 时，客户端重新核对订阅范围。服务端无需持久化或补发事件，客户端也不能等下一条事件再核对。
 
-- 多标签页打开同一 Container，一处修改另一处立刻刷新；
-- 手机上传的照片在桌面浏览器里自动出现；
-- AI 管线跑完后 meta 面板自动填充，不需要用户手工刷新（这对"AI 增强"的体感是决定性的）；
-- FUSE daemon 收到实体 Dir 的 `container_changed` 后调 `fuse_lowlevel_notify_inval_entry`，
-  内核缓存可以开到很长的 `entry_timeout` / `attr_timeout`，getattr/readdir 的 RPC 量下降一个数量级。
+#### CYFS 目录同步（设计目标）
 
-`hint` 是尽力而为的：客户端**不得**依赖 hint 做增量更新的正确性来源，
-只能用它做"是否值得重拉"的优化。正确性来源永远是 Container 的 opaque `revision`。
-
-**【待决策】** watch 的重连语义。建议：SSE 断线重连时带 `Last-Event-ID`（= 上次收到的 `server_rev`），
-服务端若无法补齐（缓冲已滚动）则返回一条 `resync` 事件，客户端全量重拉。
-不设计"保证不丢事件"——那会把服务端拖成一个消息队列。
+1. **跟踪目录身份。** 同步方跟踪可变目录的稳定 `LiveRef`，启用通知时订阅该目录。首次同步、收到提示、
+   重连后和定期核对时，均按当前授权回读该目录最新成功发布的完整版本。旧通知不能使同步回退。
+2. **只同步已发布的树。** 按 [Ops_v3](./NamedFileSystem_Ops_v3.md) §6.1 自底向上合并 base 和 upper。
+   只有完整发布新根 `DirObjId` 后，服务端才能提示订阅方同步该版本。有未发布的 overlay 时，
+   旧 `base_obj_id` 只代表上次发布的内容。`revision` 也不能当作根对象 ID。
+3. **比较两个完整版本。** 从上次已同步的根与新根开始，按名称比较子项。相同 `ObjId` 的子树可以跳过，
+   不同的子目录递归比较。只有在同一授权范围内确认新版本缺少旧条目时，才判为删除。权限变化、`NeedPull`、
+   读取失败或发布未完成都不能当作删除。同步成功后再更新本地基线。这样得到的是两版之间的净变化，无法还原中间操作。
 
 ---
 
@@ -903,9 +913,9 @@ data: {"path":"cyfs:///home/private","dims":["index.semantic"]}
 | 对象 | 缓存策略 | 失效方式 |
 |---|---|---|
 | Frozen 子树（含其中所有文件、目录、缩略图） | `Cache-Control: public, max-age=31536000, immutable` | 永不失效 |
-| Live Container（Dir / View / Collection / Group） | 客户端按 opaque `revision` 缓存 | `watch` 推 `container_changed`；无 watch 时按 `hello` 返回的 `attr_ttl` 兜底 |
-| Live 文件属性 | 同上 | 同上 |
-| Meta | 按 `meta_digest` 缓存 | `meta_changed` |
+| Live Container（Dir / View / Collection / Group） | 客户端按 opaque `revision` 缓存 | 刷新或 `attr_ttl` 到期时回读，`container_changed` 可提前触发 |
+| Live 文件属性 | 按文件版本缓存 | 刷新或 `attr_ttl` 到期时回读 |
+| Meta | 按 `meta_digest` 缓存 | 刷新时回读，`meta_changed` 可提前触发 |
 
 第一档是 NFSP 的价值所在：一旦 File Browser 浏览到一个已 `publish_dir` 的目录，
 整棵子树（包括所有缩略图）都可以被浏览器 HTTP 缓存、Service Worker、乃至 CDN 无条件缓存。
@@ -1146,7 +1156,7 @@ POST /nfs/v1/batch
 
 | # | PRD 问题 | 协议侧结论 |
 |---|---|---|
-| 1 | Topic 自动发现的触发机制与更新频率 | 协议不定义生成时机，只定义 View `revision` + `stale` 标志 + `container_changed` 事件。生成由 trigger 平面驱动，前端只需订阅。 |
+| 1 | Topic 自动发现的触发机制与更新频率 | 生成由 trigger 平面驱动。前端回读 View 的 `revision` 和 `stale` 标志，可选订阅 `container_changed` 提前刷新。 |
 | 2 | 手动 Topic 与自动 Topic 冲突如何合并 | **用与文件系统同构的 overlay 解决**：自动结果 = Base Layer，`view_patch` 的 add/remove/pin = Upper Layer，`origin` 标为 `merged`。不需要新的冲突处理规则。 |
 | 3 | AI 命中解释展示到什么程度 | 协议返回结构化 `explain{matcher, evidence, evidence_ref}`，展示程度是纯前端决策，可随时调整而不动协议。 |
 | 4 | Story 的数据来源边界 | 由 **meta ns 白名单** 定义（`story.im` / `story.share` / `story.kb` …），每条 record 带 `source.app_id` 与 `visibility`。边界是配置项，不是硬编码。协议保证：`visibility` 低于当前主体权限的 record 在服务端就被过滤掉（PRD 12.4）。 |
@@ -1213,7 +1223,9 @@ POST /nfs/v1/batch
 `hello` / `bye` / `resolve` / `stat` / `list` / `batch` /
 `probe` / `open_write` / `commit_file` / `mkdir` / `move` / `delete` /
 `get_meta` / `search` / `open_view` / `create_collection` / `open_collection` /
-`collection_patch` / `grant` / `repr` / `watch`
+`collection_patch` / `grant` / `repr`
+
+`watch` 由 `watch.sse` 单独协商，MVP 不要求提供（§4.4、§5.6）。
 
 不含：`get_tree`、`bind_ref`、`unlink`、`publish_dir`、`view_patch`、`set_meta`、`set_policy`、
 `referral`（设备视图可先只读硬编码）、跨 Zone。
@@ -1250,7 +1262,7 @@ POST /nfs/v1/batch
 | D8 | "知道 ObjId 即可读"是否开 Zone 级开关 | 已定：不提供（§7.3） |
 | D9 | 隐私目录是否生成缩略图 | 待定，倾向于跟随 `ai.process` 维度 |
 | D10 | `list` 游标在并发变更下的语义 | 不重置，返回 `revision_changed` 由客户端决策 |
-| D11 | watch 断线重连是否保证不丢事件 | 否，提供 `resync` 事件即可 |
+| D11 | watch 是否必需、断线后如何恢复 | 已定。按会话协商，OS FS 后端不开启。通知有损，重连或收到 `resync` 后按当前权限回读，无补发保证（§5.6）。 |
 | D12 | 数据面鉴权的宽窄（裸 ObjId 请求的默认裁决档位） | 已定：L2，凭证是 `hint` 里的令牌；公开内容仍可裸取，保留 G2 的多源分发（§7.3.1） |
 | D13 | DFS native entry 与 filedb virtual binding 被旁路写成同名时如何呈现 | 协议返回 `conflicts[]` + `NAMESPACE_CONFLICT`，不得静默覆盖或改绑；具体修复 UI 待产品定案 |
 
