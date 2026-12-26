@@ -162,11 +162,11 @@ async fn put_get_list_delete_keep_pins_symmetric() {
     assert!(!e.store.delete(&id, &c, "x/a.txt", None, None).await.unwrap().deleted);
 
     let kinds: Vec<_> = e.events.lock().unwrap().iter().filter_map(|ev| match ev {
-        BucketEvent::Object { event, .. } => Some(*event),
+        BucketEvent::KeyChanged { change, .. } => Some(*change),
         _ => None,
     }).collect();
-    assert_eq!(kinds.iter().filter(|k| **k == ObjectEventKind::ObjectCreated).count(), 3);
-    assert_eq!(kinds.iter().filter(|k| **k == ObjectEventKind::ObjectRemoved).count(), 2);
+    assert_eq!(kinds.iter().filter(|k| **k == KeyChange::Written).count(), 3);
+    assert_eq!(kinds.iter().filter(|k| **k == KeyChange::Removed).count(), 2);
 }
 
 #[tokio::test]
@@ -545,7 +545,7 @@ async fn lifecycle_ttl_noncurrent_and_cache_lru() {
     assert_eq!((report.expired_objects, report.expired_noncurrent), (1, 1));
     assert!(e.store.get(&scratch, &c, "tmp", None).await.is_err());
     assert_eq!(e.store.list_versions(&notes, &c, "n").await.unwrap().len(), 1);
-    assert!(e.events.lock().unwrap().iter().any(|ev| matches!(ev, BucketEvent::Object { event: ObjectEventKind::ObjectExpired, .. })));
+    assert!(e.events.lock().unwrap().iter().any(|ev| matches!(ev, BucketEvent::KeyChanged { change: KeyChange::Removed, .. })));
 
     // cache: over the soft quota the least recently read keys go first; writes are never refused
     for i in 0..3u8 {
@@ -555,6 +555,50 @@ async fn lifecycle_ttl_noncurrent_and_cache_lru() {
     let report = e.store.run_lifecycle(now_ms()).await.unwrap();
     assert_eq!(report.cache_evicted, 1);
     assert!(e.store.get(&cache, &c, "t0", None).await.is_err());
+}
+
+/// Two tasks and a note share a picture: what each lets go of is its own version of its own key.
+#[tokio::test]
+async fn task_leftovers_expire_without_touching_later_writes() {
+    let e = env().await;
+    let scratch = user_bucket("app", "alice", "scratch");
+    let notes = user_bucket("app", "alice", "notes");
+    e.store.ensure_bucket(&scratch, &decl("data", "temp", serde_json::json!({"default_ttl_days": 1}))).unwrap();
+    e.store.ensure_bucket(&notes, &decl("data", "documents", serde_json::json!({}))).unwrap();
+    let c = caller("alice", "app", &[(&scratch, RW), (&notes, RW)]);
+    let picture = file(&e.store, "picture", b"picture").await;
+    let redrawn = file(&e.store, "redrawn", b"redrawn").await;
+    let a1 = e.store.put(&scratch, &c, put("task-a/out.png", &picture)).await.unwrap().version;
+    let b1 = e.store.put(&scratch, &c, put("task-b/out.png", &picture)).await.unwrap().version;
+    e.store
+        .copy(&c, CopyRequest {
+            src_bucket_id: scratch.to_string(),
+            src_key: "task-a/out.png".into(),
+            src_version: Some(a1),
+            dst_bucket_id: notes.to_string(),
+            dst_key: "page-1/picture.png".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Task A cleans up what it recorded. Its key was written again meanwhile: that version is not A's to delete.
+    let a2 = e.store.put(&scratch, &c, put("task-a/out.png", &redrawn)).await.unwrap().version;
+    assert!(matches!(e.store.delete(&scratch, &c, "task-a/out.png", Some(a1), None).await, Err(BucketError::NoSuchKey(_))));
+    assert_eq!(e.store.get(&scratch, &c, "task-a/out.png", None).await.unwrap().version, a2);
+
+    // Task B died. The sweep looked its key up, then somebody wrote there: only the version looked up goes.
+    let bucket = e.store.bucket(&scratch).unwrap();
+    let b2 = e.store.put(&scratch, &c, put("task-b/out.png", &redrawn)).await.unwrap().version;
+    assert!(!e.store.expire_row(&bucket, "task-b/out.png", b1, true).await.unwrap());
+    assert_eq!(e.store.get(&scratch, &c, "task-b/out.png", None).await.unwrap().version, b2);
+    assert_eq!(pins(&e.store, &scratch).await, vec![redrawn.clone()], "the picture is only the note's now");
+
+    let report = e.store.run_lifecycle(now_ms() + 2 * DAY_MS).await.unwrap();
+    assert_eq!(report.expired_objects, 2);
+    assert!(pins(&e.store, &scratch).await.is_empty());
+    let (kept, availability) = e.store.head(&notes, &c, "page-1/picture.png", None).await.unwrap();
+    assert_eq!((kept.obj_id.as_deref(), availability), (Some(picture.as_str()), Availability::Local));
 }
 
 #[tokio::test]
@@ -1288,4 +1332,239 @@ async fn data_plane_never_runs_active_content_or_widens_caching() {
     assert_eq!(resp.headers()["content-type"], "text/html");
     assert!(resp.headers()["content-security-policy"].to_str().unwrap().starts_with("sandbox"));
     assert_eq!(resp.headers()["cache-control"], "public, max-age=99");
+}
+
+fn commit_op(intent: CommitIntent, checkpoint: &str, key: &str, obj: &str) -> CommitOp {
+    CommitOp { intent, checkpoint: checkpoint.into(), put: put(key, obj) }
+}
+
+async fn state(e: &Env, id: &BucketId, c: &Caller, key: &str) -> KeyState {
+    e.store.key_state(id, c, key).await.unwrap()
+}
+
+#[tokio::test]
+async fn strict_commits_never_revive_a_deleted_key_by_themselves() {
+    let e = env().await;
+    let id = user_bucket("game", "alice", "saves");
+    e.store.ensure_bucket(&id, &decl("data", "app_data", serde_json::json!({}))).unwrap();
+    let c = caller("alice", "game", &[(&id, RW)]);
+    let a = file(&e.store, "a", b"one").await;
+
+    let never = state(&e, &id, &c, "s").await;
+    assert_eq!((never.state, never.binding.is_none()), (KeyStateKind::Never, true));
+    let done = e.store.commit(&id, &c, vec![commit_op(CommitIntent::CreateFirst, &never.checkpoint, "s", &a)]).await.unwrap();
+    assert_eq!(done.epoch, never.epoch);
+    let live = state(&e, &id, &c, "s").await;
+    assert_eq!((live.state, &live.checkpoint), (KeyStateKind::Live, &done.results[0].checkpoint));
+    assert_eq!(live.binding.as_ref().unwrap().obj_id.as_deref(), Some(a.as_str()));
+
+    // The same content written again still moves the checkpoint.
+    let r = e.store.commit(&id, &c, vec![commit_op(CommitIntent::Replace, &live.checkpoint, "s", &a)]).await.unwrap();
+    assert_ne!(r.results[0].checkpoint, live.checkpoint);
+    let stale = e.store.commit(&id, &c, vec![commit_op(CommitIntent::Replace, &live.checkpoint, "s", &a)]).await;
+    assert!(matches!(stale, Err(BucketError::PreconditionFailed(_))), "{stale:?}");
+
+    let live = state(&e, &id, &c, "s").await;
+    e.store.commit(&id, &c, vec![commit_op(CommitIntent::Delete, &live.checkpoint, "s", "")]).await.unwrap();
+    let d1 = state(&e, &id, &c, "s").await;
+    assert_eq!(d1.state, KeyStateKind::Deleted);
+    for intent in [CommitIntent::CreateFirst, CommitIntent::Replace, CommitIntent::Initialize] {
+        let r = e.store.commit(&id, &c, vec![commit_op(intent, &d1.checkpoint, "s", &a)]).await;
+        assert!(matches!(r, Err(BucketError::PreconditionFailed(_))), "{intent:?}: {r:?}");
+    }
+    assert!(matches!(
+        e.store.commit(&id, &c, vec![commit_op(CommitIntent::CreateFirst, &never.checkpoint, "s", &a)]).await,
+        Err(BucketError::PreconditionFailed(_))
+    ));
+
+    // Another device restores and deletes the same content again: d1 is over.
+    let r = e.store.commit(&id, &c, vec![commit_op(CommitIntent::Restore, &d1.checkpoint, "s", &a)]).await.unwrap();
+    e.store.commit(&id, &c, vec![commit_op(CommitIntent::Delete, &r.results[0].checkpoint, "s", "")]).await.unwrap();
+    assert!(matches!(
+        e.store.commit(&id, &c, vec![commit_op(CommitIntent::Restore, &d1.checkpoint, "s", &a)]).await,
+        Err(BucketError::PreconditionFailed(_))
+    ));
+    assert_eq!(state(&e, &id, &c, "s").await.state, KeyStateKind::Deleted);
+
+    // Checkpoints belong to one key.
+    let other = state(&e, &id, &c, "t").await;
+    assert!(e.store.commit(&id, &c, vec![commit_op(CommitIntent::CreateFirst, &other.checkpoint, "u", &a)]).await.is_err());
+
+    // A recreated bucket is another instance.
+    let ui = owner_ui("alice", &id);
+    e.store.delete_bucket(&id, &ui).await.unwrap();
+    e.store.ensure_bucket(&id, &decl("data", "app_data", serde_json::json!({}))).unwrap();
+    let again = state(&e, &id, &c, "s").await;
+    assert_eq!(again.state, KeyStateKind::Never);
+    assert_ne!((again.epoch, again.checkpoint), (never.epoch, never.checkpoint));
+}
+
+#[tokio::test]
+async fn a_strict_commit_is_all_or_nothing() {
+    let e = env().await;
+    let id = user_bucket("game", "alice", "saves");
+    e.store.ensure_bucket(&id, &decl("data", "app_data", serde_json::json!({}))).unwrap();
+    let c = caller("alice", "game", &[(&id, RW)]);
+    let (a, b) = (file(&e.store, "a", b"one").await, file(&e.store, "b", b"two").await);
+    let (sa, sb) = (state(&e, &id, &c, "a").await, state(&e, &id, &c, "b").await);
+    e.store.put(&id, &c, put("b", &b)).await.unwrap();
+    let ops = |sb: &KeyState, intent| {
+        vec![commit_op(CommitIntent::CreateFirst, &sa.checkpoint, "a", &a), commit_op(intent, &sb.checkpoint, "b", &a)]
+    };
+    assert!(matches!(e.store.commit(&id, &c, ops(&sb, CommitIntent::CreateFirst)).await, Err(BucketError::PreconditionFailed(_))));
+    assert_eq!(state(&e, &id, &c, "a").await, sa);
+    assert_eq!(pins(&e.store, &id).await, vec![b.clone()]);
+    let sb = state(&e, &id, &c, "b").await;
+    let done = e.store.commit(&id, &c, ops(&sb, CommitIntent::Replace)).await.unwrap();
+    assert_eq!(done.results.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+    assert_eq!(pins(&e.store, &id).await, vec![a.clone()]);
+
+    let twice = vec![commit_op(CommitIntent::Delete, "x", "a", ""), commit_op(CommitIntent::Delete, "x", "a", "")];
+    assert!(matches!(e.store.commit(&id, &c, twice).await, Err(BucketError::InvalidArgument(_))));
+    assert!(matches!(e.store.commit(&id, &c, vec![]).await, Err(BucketError::InvalidArgument(_))));
+}
+
+#[tokio::test]
+async fn every_change_of_the_visible_binding_moves_the_checkpoint() {
+    let e = env().await;
+    let id = user_bucket("notes", "alice", "docs");
+    e.store.ensure_bucket(&id, &decl("data", "app_data", serde_json::json!({"versioning": true}))).unwrap();
+    let c = caller("alice", "notes", &[(&id, RW)]);
+    let (a, b) = (file(&e.store, "a", b"one").await, file(&e.store, "b", b"two").await);
+
+    let v1 = e.store.put(&id, &c, put("k", &a)).await.unwrap().version;
+    let s1 = state(&e, &id, &c, "k").await;
+    e.store.set_metadata(&id, &c, "k", Some("text/x".into()), None, None).await.unwrap();
+    assert_eq!(state(&e, &id, &c, "k").await.checkpoint, s1.checkpoint, "metadata edits are not covered");
+    let v2 = e.store.put(&id, &c, put("k", &b)).await.unwrap().version;
+    let s2 = state(&e, &id, &c, "k").await;
+    let v3 = e.store.put(&id, &c, put("k", &b)).await.unwrap().version;
+    let s3 = state(&e, &id, &c, "k").await;
+
+    // Only the current version matters; removing it brings the older one back.
+    e.events.lock().unwrap().clear();
+    e.store.delete(&id, &c, "k", Some(v2), None).await.unwrap();
+    assert_eq!(state(&e, &id, &c, "k").await.checkpoint, s3.checkpoint);
+    assert!(e.events.lock().unwrap().is_empty());
+    e.store.delete(&id, &c, "k", Some(v3), None).await.unwrap();
+    let back = state(&e, &id, &c, "k").await;
+    assert_eq!((back.state, back.binding.as_ref().unwrap().version), (KeyStateKind::Live, v1));
+    assert!(back.checkpoint != s1.checkpoint && back.checkpoint != s2.checkpoint);
+
+    let marker = e.store.delete(&id, &c, "k", None, None).await.unwrap().version.unwrap();
+    let gone = state(&e, &id, &c, "k").await;
+    assert_eq!(gone.state, KeyStateKind::Deleted);
+    e.store.delete(&id, &c, "k", None, None).await.unwrap();
+    assert_eq!(state(&e, &id, &c, "k").await, gone, "deleting a deleted key changes nothing");
+    e.store.delete(&id, &c, "k", Some(marker), None).await.unwrap();
+    let revived = state(&e, &id, &c, "k").await;
+    assert_eq!(revived.state, KeyStateKind::Live);
+    assert_ne!(revived.checkpoint, back.checkpoint);
+    let changes: Vec<_> = e.events.lock().unwrap().iter().map(|ev| match ev {
+        BucketEvent::KeyChanged { change, .. } => *change,
+        other => panic!("{other:?}"),
+    }).collect();
+    assert_eq!(changes, vec![KeyChange::Written, KeyChange::Removed, KeyChange::Written]);
+
+    // The last delete marker is swept; the key stays known as deleted.
+    e.store.delete(&id, &c, "k", None, None).await.unwrap();
+    e.store.delete(&id, &c, "k", Some(v1), None).await.unwrap();
+    let gone = state(&e, &id, &c, "k").await;
+    e.store.set_lifecycle(&id, &owner_ui("alice", &id), vec![LifecycleRule::ExpiredDeleteMarker]).await.unwrap();
+    assert_eq!(e.store.run_lifecycle(now_ms()).await.unwrap().removed_markers, 1);
+    assert_eq!(state(&e, &id, &c, "k").await, gone);
+    assert_eq!(e.store.reconcile(true).await.unwrap().key_state_mismatch, 0);
+}
+
+#[tokio::test]
+async fn strict_commits_check_permissions_and_bucket() {
+    let e = env().await;
+    let id = user_bucket("game", "alice", "saves");
+    e.store.ensure_bucket(&id, &decl("data", "app_data", serde_json::json!({}))).unwrap();
+    let a = file(&e.store, "a", b"one").await;
+    let creator = caller("alice", "game", &[(&id, &[Action::Read, Action::Create])]);
+    let s = state(&e, &id, &creator, "k").await;
+    e.store.commit(&id, &creator, vec![commit_op(CommitIntent::CreateFirst, &s.checkpoint, "k", &a)]).await.unwrap();
+    let s = state(&e, &id, &creator, "k").await;
+    for intent in [CommitIntent::Replace, CommitIntent::Delete] {
+        assert!(matches!(
+            e.store.commit(&id, &creator, vec![commit_op(intent, &s.checkpoint, "k", &a)]).await,
+            Err(BucketError::PermissionDenied(_))
+        ));
+    }
+    let blind = caller("alice", "game", &[(&id, &[Action::Write, Action::Delete])]);
+    assert!(matches!(e.store.key_state(&id, &blind, "k").await, Err(BucketError::PermissionDenied(_))));
+    assert!(matches!(
+        e.store.commit(&id, &blind, vec![commit_op(CommitIntent::Replace, &s.checkpoint, "k", &a)]).await,
+        Err(BucketError::PermissionDenied(_))
+    ));
+
+    let zone = BucketId::zone("game", "shared").unwrap();
+    e.store.ensure_bucket(&zone, &decl("data", "app_data", serde_json::json!({"scope": "zone"}))).unwrap();
+    let c = caller("alice", "game", &[(&zone, RW)]);
+    assert!(matches!(e.store.key_state(&zone, &c, "k").await, Err(BucketError::PolicyViolation(_))));
+}
+
+#[tokio::test]
+async fn a_restored_bucket_is_a_new_instance_with_partial_history() {
+    let e = env().await;
+    let id = user_bucket("notes", "alice", "docs");
+    e.store.ensure_bucket(&id, &decl("data", "documents", serde_json::json!({}))).unwrap();
+    let c = caller("alice", "notes", &[(&id, ALL)]);
+    let ui = owner_ui("alice", &id);
+    let a = file(&e.store, "a", b"one").await;
+    e.store.put(&id, &c, put("live", &a)).await.unwrap();
+    e.store.put(&id, &c, put("gone", &a)).await.unwrap();
+    e.store.delete(&id, &c, "gone", None, None).await.unwrap();
+    let before = state(&e, &id, &c, "live").await;
+    let snap = e.store.snapshot(&id, &ui, None, true).await.unwrap();
+    let ui_target = user_bucket("notes", "alice", "copy");
+    e.store.ensure_bucket(&ui_target, &decl("data", "documents", serde_json::json!({}))).unwrap();
+    let c2 = caller("alice", "notes", &[(&ui_target, ALL)]);
+    let fresh = state(&e, &ui_target, &c2, "live").await;
+    e.store.restore_from_snapshot(&ui_target, &owner_ui("alice", &ui_target), &snap.root_obj_id).await.unwrap();
+    let live = state(&e, &ui_target, &c2, "live").await;
+    assert_eq!(live.state, KeyStateKind::Live);
+    assert!(live.epoch != fresh.epoch && live.epoch != before.epoch);
+    assert_eq!(state(&e, &ui_target, &c2, "gone").await.state, KeyStateKind::Deleted);
+    let unknown = state(&e, &ui_target, &c2, "other").await;
+    assert_eq!(unknown.state, KeyStateKind::Unknown);
+    assert!(e.store.commit(&ui_target, &c2, vec![commit_op(CommitIntent::CreateFirst, &unknown.checkpoint, "other", &a)]).await.is_err());
+    e.store.commit(&ui_target, &c2, vec![commit_op(CommitIntent::Initialize, &unknown.checkpoint, "other", &a)]).await.unwrap();
+    assert_eq!(e.store.reconcile(true).await.unwrap().key_state_mismatch, 0);
+}
+
+#[tokio::test]
+async fn a_state_that_contradicts_the_binding_stops_strict_commits() {
+    let e = env().await;
+    let id = user_bucket("game", "alice", "saves");
+    e.store.ensure_bucket(&id, &decl("data", "app_data", serde_json::json!({}))).unwrap();
+    let c = caller("alice", "game", &[(&id, RW)]);
+    let a = file(&e.store, "a", b"one").await;
+    e.store.put(&id, &c, put("k", &a)).await.unwrap();
+    let s = state(&e, &id, &c, "k").await;
+    e.store.db.write(|tx| crate::db::exec(tx, "DELETE FROM bucket_key_states", [])).unwrap();
+    assert!(matches!(e.store.key_state(&id, &c, "k").await, Err(BucketError::IndexInconsistent(_))));
+    assert!(matches!(
+        e.store.commit(&id, &c, vec![commit_op(CommitIntent::Replace, &s.checkpoint, "k", &a)]).await,
+        Err(BucketError::IndexInconsistent(_))
+    ));
+    assert_eq!(e.store.reconcile(true).await.unwrap().key_state_mismatch, 1);
+    assert_eq!(e.store.issues(&id).unwrap().len(), 1);
+    e.store.put(&id, &c, put("k", &a)).await.unwrap();
+    assert_eq!(e.store.reconcile(true).await.unwrap().key_state_mismatch, 0);
+    assert!(e.store.issues(&id).unwrap().is_empty());
+}
+
+#[test]
+fn an_index_of_another_format_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bucket-index.db");
+    drop(IndexDb::open(&path).unwrap());
+    drop(IndexDb::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA user_version = 0; DROP TABLE bucket_key_states").unwrap();
+    assert!(matches!(IndexDb::open(&path), Err(BucketError::Db(_))));
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'bucket_key_states'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0);
 }

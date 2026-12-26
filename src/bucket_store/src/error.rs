@@ -58,6 +58,8 @@ pub enum BucketError {
     Store(String),
     #[error("index db: {0}")]
     Db(String),
+    #[error("index inconsistent: {0}")]
+    IndexInconsistent(String),
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -86,6 +88,7 @@ impl BucketError {
             Self::Conflict(_) => "conflict",
             Self::Store(_) => "store_error",
             Self::Db(_) => "db_error",
+            Self::IndexInconsistent(_) => "index_inconsistent",
             Self::Internal(_) => "internal_error",
         }
     }
@@ -104,7 +107,7 @@ impl BucketError {
             Self::QuotaExceeded(_) => 507,
             Self::ObjectTooLarge { .. } => 413,
             Self::ContentNotAvailable(_) | Self::Conflict(_) => 409,
-            Self::Store(_) | Self::Db(_) | Self::Internal(_) => 500,
+            Self::Store(_) | Self::Db(_) | Self::IndexInconsistent(_) | Self::Internal(_) => 500,
         }
     }
 

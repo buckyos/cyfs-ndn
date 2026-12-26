@@ -60,7 +60,7 @@ impl From<BucketError> for S3Error {
             BucketError::InvalidArgument(_) | BucketError::OriginRequired(_) => (StatusCode::BAD_REQUEST, "InvalidArgument"),
             BucketError::KindMismatch(_) | BucketError::PolicyViolation(_) => (StatusCode::BAD_REQUEST, "InvalidRequest"),
             BucketError::ContentNotAvailable(_) | BucketError::Conflict(_) => (StatusCode::CONFLICT, "OperationAborted"),
-            BucketError::Store(_) | BucketError::Db(_) | BucketError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+            BucketError::Store(_) | BucketError::Db(_) | BucketError::IndexInconsistent(_) | BucketError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
         };
         S3Error::new(status, code, e.to_string())
     }

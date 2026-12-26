@@ -3,6 +3,7 @@
 
 use crate::db::*;
 use crate::error::*;
+use crate::keystate::{mismatched_keys, KEY_STATE_ISSUE};
 use crate::store::{count_refs, BucketStore};
 use crate::types::*;
 use named_store::{PinInfo, PinScope};
@@ -23,6 +24,7 @@ pub struct ReconcileReport {
     pub snapshot_stray_unpinned: u64,
     pub missing_content: u64,
     pub usage_drift: u64,
+    pub key_state_mismatch: u64,
 }
 
 impl BucketStore {
@@ -166,6 +168,15 @@ impl BucketStore {
                 if self.recompute_usage(&bucket.bucket_id)?.drifted {
                     report.usage_drift += 1;
                 }
+                let mismatched = self.db.read(|c| mismatched_keys(c, bucket, 100))?;
+                self.db.write(|tx| {
+                    if mismatched.is_empty() {
+                        exec(tx, "DELETE FROM bucket_issues WHERE bucket_id = ?1 AND kind = ?2", params![key, KEY_STATE_ISSUE])?;
+                        return Ok(());
+                    }
+                    record_issue(tx, &bucket.bucket_id, KEY_STATE_ISSUE, KEY_STATE_ISSUE, &format!("states of {mismatched:?} do not match their bindings"), now)
+                })?;
+                report.key_state_mismatch += mismatched.len() as u64;
                 if bucket.data_policy.pin_scope() != Some(PinScope::Recursive) {
                     continue;
                 }

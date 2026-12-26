@@ -5,7 +5,6 @@
 use crate::access::*;
 use crate::content::store_bytes;
 use crate::error::*;
-use crate::events::ObjectEventKind;
 use crate::store::BucketStore;
 use crate::types::*;
 use buckyos_http_server::ServerError;
@@ -164,7 +163,7 @@ impl BucketStore {
     async fn missing(&self, bucket: &BucketInfo, b: &Binding) -> BucketError {
         match bucket.data_policy {
             DataPolicy::Cache => {
-                if let Err(e) = self.delete_system(bucket, &b.key, None, ObjectEventKind::ObjectExpired).await {
+                if let Err(e) = self.delete_current(bucket, &b.key, b.version).await {
                     log::warn!("drop evicted {}/{}: {e}", bucket.bucket_id, b.key);
                 }
                 BucketError::ContentEvicted(b.key.clone())

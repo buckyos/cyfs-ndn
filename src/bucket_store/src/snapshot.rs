@@ -6,7 +6,8 @@ use crate::access::*;
 use crate::content::{load_file, read_file, store_bytes};
 use crate::db::*;
 use crate::error::*;
-use crate::store::{count_refs, BucketStore};
+use crate::keystate;
+use crate::store::{count_refs, next_version, BucketStore};
 use crate::types::*;
 use named_store::{NamedDataMgr, PinScope};
 use ndn_lib::{load_named_obj, DirObject, NdnError, ObjId, SimpleMapItem, OBJ_TYPE_DIR, OBJ_TYPE_FILE};
@@ -395,6 +396,9 @@ impl BucketStore {
         if self.bucket(id)?.version_count > 0 {
             return Err(BucketError::Conflict(format!("{id} is not empty; restore into an empty bucket")));
         }
+        // Keys the snapshot shows as deleted: it has versions of them, none current.
+        let bound: BTreeSet<String> = manifest.entries.iter().filter(|e| e.is_current).map(|e| e.key.clone()).collect();
+        let deleted: BTreeSet<String> = manifest.entries.iter().filter(|e| !bound.contains(&e.key)).map(|e| e.key.clone()).collect();
         let mut missing = Vec::new();
         let mut ready = Vec::new();
         let mut checked: HashMap<String, bool> = HashMap::new();
@@ -484,6 +488,13 @@ impl BucketStore {
                 }
             }
             exec(tx, "UPDATE buckets SET version_seq = MAX(version_seq, ?2) WHERE bucket_id = ?1", params![id.to_string(), max_version as i64])?;
+            keystate::replace_instance(tx, id, now)?;
+            let mut keys: BTreeMap<&str, bool> = deleted.iter().map(|k| (k.as_str(), false)).collect();
+            keys.extend(current.keys().map(|k| (k.as_str(), true)));
+            for (key, live) in keys {
+                let revision = next_version(tx, id)?;
+                keystate::record_key(tx, &bucket, key, live, revision, now)?;
+            }
             Ok(())
         })?;
         self.recompute_usage(id)?;

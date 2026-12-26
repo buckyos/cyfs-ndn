@@ -579,6 +579,67 @@ pub enum BatchResult {
     Delete(DeleteResult),
 }
 
+/// What the index knows about a key (`bucket.key_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyStateKind {
+    /// Never written since the bucket was created.
+    Never,
+    Live,
+    Deleted,
+    /// Not bound now, and the bucket's record does not reach back to its creation.
+    Unknown,
+}
+
+str_enum!(KeyStateKind { Never => "never", Live => "live", Deleted => "deleted", Unknown => "unknown" });
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeyState {
+    pub state: KeyStateKind,
+    /// The bucket instance. It changes when the bucket is recreated or restored.
+    pub epoch: String,
+    /// Opaque: proves to a commit what the caller saw. Not a credential.
+    pub checkpoint: String,
+    /// The current binding of a live key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<Binding>,
+}
+
+/// What the writer means to do; each fits exactly one [`KeyStateKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitIntent {
+    CreateFirst,
+    Replace,
+    Delete,
+    Restore,
+    Initialize,
+}
+
+/// One key of a strict commit. A delete uses only the key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitOp {
+    pub intent: CommitIntent,
+    pub checkpoint: String,
+    #[serde(flatten)]
+    pub put: PutRequest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitItem {
+    pub key: String,
+    #[serde(flatten)]
+    pub result: BatchResult,
+    /// The checkpoint after this commit.
+    pub checkpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitResult {
+    pub epoch: String,
+    pub results: Vec<CommitItem>,
+}
+
 /// A bucket row with its statistics (`bucket.stat`, `bucket.list`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BucketInfo {
@@ -609,6 +670,11 @@ pub struct BucketInfo {
 }
 
 impl BucketInfo {
+    /// User data worth telling "deleted" from "never written" (`bucket.key_state`, `bucket.commit`).
+    pub fn records_keys(&self) -> bool {
+        self.scope == BucketScope::User && matches!(self.data_policy, DataPolicy::Documents | DataPolicy::AppData | DataPolicy::Collected)
+    }
+
     pub fn decl(&self) -> BucketDecl {
         BucketDecl {
             kind: self.kind,

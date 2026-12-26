@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
+/// `PRAGMA user_version` of the index. Node Updater converts older files.
+pub const INDEX_SCHEMA_VERSION: i64 = 1;
+
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS buckets (
   bucket_id        TEXT PRIMARY KEY,
@@ -34,6 +37,24 @@ CREATE TABLE IF NOT EXISTS buckets (
 );
 CREATE INDEX IF NOT EXISTS buckets_owner ON buckets(owner, appid);
 CREATE INDEX IF NOT EXISTS buckets_app ON buckets(appid, owner);
+
+CREATE TABLE IF NOT EXISTS bucket_instances (
+  bucket_id  TEXT PRIMARY KEY,
+  epoch      TEXT NOT NULL UNIQUE,
+  history    TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+-- The last change of every key ever written in an epoch (§3.1 of the NFS and bucket design).
+CREATE TABLE IF NOT EXISTS bucket_key_states (
+  epoch      TEXT NOT NULL,
+  key        TEXT NOT NULL,
+  revision   INTEGER NOT NULL,
+  state      TEXT NOT NULL,
+  changed_at INTEGER NOT NULL,
+  PRIMARY KEY (epoch, key)
+);
+CREATE INDEX IF NOT EXISTS bucket_key_states_revision ON bucket_key_states(epoch, revision);
 
 CREATE TABLE IF NOT EXISTS bindings (
   bucket_id        TEXT NOT NULL,
@@ -220,7 +241,16 @@ impl IndexDb {
     fn init(conn: Connection) -> BucketResult<Self> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(SCHEMA)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let tables: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))?;
+        if version == 0 && tables == 0 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(SCHEMA)?;
+            tx.pragma_update(None, "user_version", INDEX_SCHEMA_VERSION)?;
+            tx.commit()?;
+        } else if version != INDEX_SCHEMA_VERSION {
+            return Err(BucketError::Db(format!("the bucket index has format {version}, this build reads {INDEX_SCHEMA_VERSION}")));
+        }
         Ok(IndexDb { conn: Mutex::new(conn) })
     }
 
@@ -399,6 +429,16 @@ pub(crate) fn update_binding_meta(tx: &Transaction, b: &Binding) -> BucketResult
             opt_json_map(&b.tags),
             opt_json_map(&b.http_headers),
         ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn record_issue(tx: &Transaction, id: &BucketId, subject: &str, kind: &str, detail: &str, now: i64) -> BucketResult<()> {
+    exec(
+        tx,
+        "INSERT INTO bucket_issues (bucket_id, subject, kind, detail, at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(bucket_id, subject, kind) DO UPDATE SET detail = excluded.detail, at = excluded.at",
+        params![id.to_string(), subject, kind, detail, now],
     )?;
     Ok(())
 }

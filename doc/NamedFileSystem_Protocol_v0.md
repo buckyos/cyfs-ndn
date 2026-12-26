@@ -864,8 +864,8 @@ grant { "args": { "subtree": {"realm":"dfs","path":"/home/public/trip"},
 客户端在打开、刷新或恢复前台时按需重新列目录，写入成功后主动刷新受影响的列表。需要持续跟踪时定期核对，
 不能靠父目录的 `revision` 相等推断整棵树未变。
 
-**【现状】** 截至 2026-12-25，BuckyOS 的 [nfs_server](../../buckyos/src/frame/nfs_server/src/types.rs)
-仍在普通文件系统后端声明 `watch.sse`，关闭顺序见[服务端设计 §6](../../buckyos/product/bucky_file/nfs_server.md#6-watch-通知面)。
+**【现状】** BuckyOS 的 [nfs_server](../../buckyos/src/frame/nfs_server/src/types.rs)
+以普通文件系统为后端，不声明 `watch.sse`，也没有 `/nfs/v1/watch`，见[服务端设计 §6](../../buckyos/product/bucky_file/nfs_server.md#6-watch-通知面)。
 
 以下示例仅适用于已协商该能力的会话。按目录订阅时，若目标容器未返回 `watch_token`，客户端不能改为无过滤订阅。
 

@@ -4,7 +4,6 @@
 use crate::access::*;
 use crate::db::*;
 use crate::error::*;
-use crate::events::ObjectEventKind;
 use crate::store::{bucket_limits, BucketStore};
 use crate::types::*;
 use rusqlite::params;
@@ -55,15 +54,17 @@ impl BucketStore {
     }
 
     /// Unbinds one row; a current version in a versioned bucket first gets a delete marker.
-    async fn expire_row(&self, bucket: &BucketInfo, key: &str, version: u64, current: bool) -> BucketResult<()> {
+    /// What was written to the key after the scan stays.
+    pub(crate) async fn expire_row(&self, bucket: &BucketInfo, key: &str, version: u64, current: bool) -> BucketResult<bool> {
         if current {
-            self.delete_system(bucket, key, None, ObjectEventKind::ObjectExpired).await?;
+            let deleted = self.delete_current(bucket, key, version).await?;
             if !bucket.versioning {
-                return Ok(());
+                return Ok(deleted);
             }
         }
-        match self.delete_system(bucket, key, Some(version), ObjectEventKind::ObjectExpired).await {
-            Ok(_) | Err(BucketError::NoSuchKey(_)) => Ok(()),
+        match self.delete_version(bucket, key, version).await {
+            Ok(_) => Ok(true),
+            Err(BucketError::NoSuchKey(_)) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -90,8 +91,7 @@ impl BucketStore {
             params![id, now, BATCH],
         )?;
         for (key, version, current) in rows {
-            self.expire_row(bucket, &key, version, current).await?;
-            report.expired_objects += 1;
+            report.expired_objects += u64::from(self.expire_row(bucket, &key, version, current).await?);
         }
         for rule in &bucket.lifecycle {
             match rule {
@@ -103,9 +103,8 @@ impl BucketStore {
                          AND key >= ?2 AND key < ?3 AND created_at <= ?4 LIMIT ?5",
                         params![id, prefix, upper, before, BATCH],
                     )?;
-                    for (key, _, _) in rows {
-                        self.delete_system(bucket, &key, None, ObjectEventKind::ObjectExpired).await?;
-                        report.expired_current += 1;
+                    for (key, version, _) in rows {
+                        report.expired_current += u64::from(self.delete_current(bucket, &key, version).await?);
                     }
                 }
                 LifecycleRule::NoncurrentExpire { days } => {
@@ -115,7 +114,7 @@ impl BucketStore {
                         params![id, before, BATCH],
                     )?;
                     for (key, version, _) in rows {
-                        match self.delete_system(bucket, &key, Some(version), ObjectEventKind::ObjectExpired).await {
+                        match self.delete_version(bucket, &key, version).await {
                             Ok(_) | Err(BucketError::NoSuchKey(_)) => report.expired_noncurrent += 1,
                             Err(e) => return Err(e),
                         }
@@ -129,7 +128,7 @@ impl BucketStore {
                         params![id, BATCH],
                     )?;
                     for (key, version, _) in rows {
-                        self.delete_system(bucket, &key, Some(version), ObjectEventKind::ObjectExpired).await?;
+                        self.delete_version(bucket, &key, version).await?;
                         report.removed_markers += 1;
                     }
                 }
@@ -158,9 +157,8 @@ impl BucketStore {
             if victims.is_empty() {
                 return Ok(evicted);
             }
-            for (key, _, _) in victims {
-                self.delete_system(bucket, &key, None, ObjectEventKind::ObjectExpired).await?;
-                evicted += 1;
+            for (key, version, _) in victims {
+                evicted += u64::from(self.delete_current(bucket, &key, version).await?);
                 if self.bucket(&bucket.bucket_id)?.unique_bytes <= max {
                     return Ok(evicted);
                 }

@@ -58,6 +58,7 @@ flowchart TD
 | `quota.rs` | 桶与资源池配额、使用量报表、计数重算、阈值事件 |
 | `reconcile.rs` | 索引与实际 pin 对账、快照根修复、内容缺失检查 |
 | `lifecycle.rs` | TTL、历史版本清理、delete marker 清理、cache LRU |
+| `keystate.rs` | 桶实例、键状态与检查点、严格提交 |
 | `snapshot.rs` | manifest、派生目录树、快照注册、恢复和引用核验 |
 | `http.rs` / `content.rs` | HTTP 数据面辅助、字节与 FileObject / ChunkList 的转换 |
 | `s3.rs` | S3 密钥、multipart 上传和分段的持久化接口 |
@@ -135,6 +136,8 @@ ambient 的 Lease pin 保留描述对象，持续到该桶内最后一条绑定�
 | `buckets` | bucket_id 主键；声明、version_seq、使用量、孤儿标记 |
 | `bindings` | `(bucket_id, key, version)` 主键；当前/历史绑定、delete marker、noncurrent_at |
 | `bucket_pins` | `(bucket_id, obj_id)` 主键；ref_count、held / releasing 状态 |
+| `bucket_instances` | bucket_id 主键，epoch 唯一；这个桶实例的历史是否完整（complete / partial） |
+| `bucket_key_states` | `(epoch, key)` 主键；键最近一次变化的修订号、live / deleted、时间。删除后保留 |
 | `bucket_grants` | grant_id 主键；主体、前缀、动作与有效期 |
 | `bucket_access_tokens` | token_id 主键、token_hash 唯一索引；范围、次数、绑定身份和撤销时间 |
 | `bucket_quotas` / `pool_quotas` | 桶覆盖配置、资源池声明值与管理覆盖值 |
@@ -149,7 +152,7 @@ ambient 的 Lease pin 保留描述对象，持续到该桶内最后一条绑定�
 
 ### 3.2 并发与持久化边界
 
-`IndexDb::open` 启用 WAL、`synchronous=NORMAL` 和 5 秒 busy timeout。一个 `Mutex<Connection>` 保护数据库访问，`IndexDb::write` 在闭包成功后提交事务，失败回滚。当前 schema 通过 `CREATE TABLE IF NOT EXISTS` 初始化，尚无独立迁移版本框架。
+`IndexDb::open` 启用 WAL、`synchronous=NORMAL` 和 5 秒 busy timeout。一个 `Mutex<Connection>` 保护数据库访问，`IndexDb::write` 在闭包成功后提交事务，失败回滚。空库按 `CREATE TABLE IF NOT EXISTS` 建表。已有数据的格式由宿主标版本并在升级时转换，BuckyOS 由 Node Updater 完成，转换用到的 `restart_instances` 由本库提供。
 
 `BucketStore` 另按 bucket_id 分配 Tokio mutex，用来协调跨越 await 的 pin、绑定事务和 unpin。普通绑定变更在桶锁内读取当前配置；条件判断、绑定行、引用计数和使用量在一个 SQLite 事务中更新。不同桶仍共用索引连接，资源池检查也在这个事务域内完成。
 
@@ -214,6 +217,37 @@ releasing ── 再次绑定 ─────────→ 重新 pin 后转 h
 `copy` 检查源 key（可指定历史版本）的 read 权，再按目标桶规则创建绑定。默认复制元数据，也可选择 replace；不复制字节，目标 TTL 由目标桶的默认 TTL 生成，不沿用源 expires_at。
 
 `batch` 接受同一桶内 1–100 个 put/delete，按给定顺序在一个索引事务中执行，索引变更全成或全败。它与普通 PUT 一样，**先同步 pin，再提交事务**；不能按上游早期描述理解成先提交绑定、再异步补 pin。没有跨桶批量事务。
+
+### 4.5 键状态与严格提交
+
+普通读取对“从未写过”和“已删除”都返回 `no_such_key`。要区分它们，或者要保证旧设备不会把已删的内容写回来，用这一组接口（[keystate.rs](../src/bucket_store/src/keystate.rs)，设计见 [BuckyOS nfs-bucket-design §3.1](../../buckyos/design/nfs_server/nfs-bucket-design.md)）。它们只用于 user 范围的 `documents`、`app_data`、`collected` 桶，其余桶返回 `policy_violation`。
+
+`key_state(id, caller, key)` 需要 read 权限，返回：
+
+| 状态 | 含义 |
+| --- | --- |
+| `live` | 当前有绑定，`binding` 给出内容 |
+| `deleted` | 写过，后来删掉了 |
+| `never` | 这个桶从建立起没有写过这个键 |
+| `unknown` | 现在没有绑定，但桶的记录不完整，说不清以前有没有 |
+
+结果带 `epoch`（桶实例编号，重建或恢复后更换）和 `checkpoint`。检查点是不透明的比较值，证明提交者看到了什么，不是凭证。
+
+`commit(id, caller, ops)` 接受 1–100 个不同的键，全成或全败。每一项带意图和检查点，提交时键的状态和检查点都没有变才写入，否则返回 `precondition_failed`：
+
+| 意图 | 要求的状态 | 权限 |
+| --- | --- | --- |
+| `create_first` | `never` | read + create |
+| `replace` | `live` | read + write |
+| `delete` | `live` | read + delete |
+| `restore` | `deleted` | read + create |
+| `initialize` | `unknown` | read + create |
+
+- **记录和绑定一起变。** 键的可见绑定每变一次，就在同一个索引事务里改写 `bucket_key_states`，普通 `put`、`delete`、`copy`、生命周期清理都一样。修订号与绑定版本共用 `version_seq`。
+- **旧接口不变。** 不要求任何桶只能严格提交，用旧接口的客户端仍可能重新写入已删除的键，此时状态回到 `live`。
+- **历史是否完整。** 新建的桶是 complete，没见过的键报 `never`。升级上来的旧桶、整库恢复和从快照恢复的桶是 partial，没见过的键报 `unknown`。恢复会换 epoch，之前发出的检查点全部失效。
+- **数量上限。** 一个桶最多记录 4,000,000 个不同的键，含已删除的。达到后新键返回 `quota_exceeded`，已有的键仍可写，删除不受影响。
+- **记录与绑定不一致时** 返回 `index_inconsistent`，并记入 `bucket_issues`，不猜测状态。
 
 ## 5. 读取与列举
 
@@ -303,6 +337,8 @@ S3 的 SigV4 预签名 URL 与 bkt_ 是两套机制，前者不创建 bucket_acc
 
 对象 expires_at 清理会永久删除到期的指定版本；如果它是版本桶当前值，先创建 marker 再删除该版本。这与只执行普通 key 删除的 expire 规则不同。每次 TTL 查询及每条规则查询最多处理 500 行，到期不是实时删除承诺。
 
+清理只删除查询时看到的那个版本。查询之后有人重写了同一个键，新写入的内容保留，不计入清理数量。`delete_current(bucket, key, version)` 提供同样的语义，供已自行核对权限的宿主使用（BuckyOS 从 Files 删除应用文档时用它）。
+
 cache 另按 last_access_at（缺省 created_at）顺序解绑，直到 unique_bytes 不超过桶上限。**当前只有 cache 实现了超额 LRU 清理；ambient 虽是软配额，尚无对应超额淘汰路径。**
 
 ### 8.2 reconcile
@@ -313,13 +349,13 @@ cache 另按 last_access_at（缺省 created_at）顺序解绑，直到 unique_b
 2. 以每页 1000 条枚举 `bucket:` pin，与所有版本的绑定比对；删除无引用 pin，补齐缺失或 scope 错误的 pin。
 3. 比对 `bucket-snapshot:` pin 与快照注册表，补根 pin、清理游离根 pin。
 
-`reconcile(true)` 额外重算使用量，并检查 Recursive held 对象的内容完整性；缺失记录写入 bucket_issues。返回 `ReconcileReport` 供宿主观察修复和缺失情况。对账以索引为权威，不能从 pin 反推出已丢失的 key，也不会下载丢失内容。
+`reconcile(true)` 额外重算使用量，检查 Recursive held 对象的内容完整性，并核对键状态与当前绑定；缺失和不一致写入 bucket_issues。返回 `ReconcileReport` 供宿主观察修复和缺失情况。对账以索引为权威，不能从 pin 反推出已丢失的 key，也不会下载丢失内容。
 
 ### 8.3 事件与宿主调度
 
-`EventSink::emit` 接收对象创建、移除、过期和配额告警。事件在索引操作之后尽力投递，没有持久事件 outbox、消费确认或重放契约。
+`EventSink::emit` 接收两种事件：`KeyChanged`（键的可见绑定变了，只有桶、键和 written / removed，不带内容、对象 ID 和版本）与 `QuotaWarning`。事件在索引提交之后尽力投递，没有持久事件 outbox、消费确认或重放契约，收到提醒后应重新读取。
 
-当前 nfs-server 使用 **kevent**，对象事件路径为 `/bucket/<bucket_id>`，池告警走 `/bucket-quota/...`；不是旧注释中设想的 kmsg 通知。宿主调度见 [bucket/tasks.rs](../../buckyos/src/frame/nfs_server/src/bucket/tasks.rs)：
+当前 nfs-server 使用 **KEvent**。键名是私密信息，`KeyChanged` 只发往单独的桶键通道 `/kapi/kevent/bucket_keys/*`，由它逐次核对权限后送给订阅了这个键的会话，不进入通用事件路径；配额告警走 `/bucket-quota/...`。宿主调度见 [bucket/tasks.rs](../../buckyos/src/frame/nfs_server/src/bucket/tasks.rs)：
 
 | 时机 / 周期 | 工作 |
 | --- | --- |
@@ -351,7 +387,7 @@ manifest 保存桶的 kind / data_policy、创建时间和各条绑定的 key、
 
 ### 9.2 恢复
 
-`restore_from_snapshot` 要求目标桶已存在且没有 binding，调用者具有 manage 权，kind 与 manifest 一致。它读取 manifest，检查本地内容（ambient 只检查描述对象存在），把缺失项放入 `RestoreReport.missing`，对可恢复对象先按目标策略 pin，再在一个索引事务中重建绑定，推进 version_seq，最后重算使用量。
+`restore_from_snapshot` 要求目标桶已存在且没有 binding，调用者具有 manage 权，kind 与 manifest 一致。它读取 manifest，检查本地内容（ambient 只检查描述对象存在），把缺失项放入 `RestoreReport.missing`，对可恢复对象先按目标策略 pin，再在一个索引事务中重建绑定，推进 version_seq，最后重算使用量。恢复会给目标桶换一个 partial 实例（§4.5），并把快照里只剩历史版本的键记为 `deleted`。
 
 恢复可返回部分成功；缺内容时不会自动 pull。它直接写入 manifest 记录，不经普通 prepare_put / txn_put，不应理解为会重新执行每条记录的持有证明、TTL/origin 策略或写入配额检查。当前只核对 kind，不要求源与目标 data_policy 相同，也不恢复授权、令牌、配额配置和 S3 会话。
 
@@ -442,8 +478,9 @@ nfs-server 的实现入口为 [src/frame/nfs_server/src/bucket](../../buckyos/sr
 | 用例组 | 覆盖内容 |
 | --- | --- |
 | 基础读写 | put/get/list/delete、前缀/分隔符、pin 对称、条件写、版本和 marker 提升 |
+| 键状态 | 五种意图、检查点失效、整批回滚、权限、恢复后的实例、与绑定不一致时停止 |
 | 策略与权限 | kind、六档策略、配额、grant/token、创建者规则、copy 持有证明、batch 回滚 |
-| 维护 | TTL、历史清理、cache LRU、人为破坏 pin 后 reconcile、NDM maintenance 级联 |
+| 维护 | TTL、历史清理、cache LRU、清理期间的新写入保留、人为破坏 pin 后 reconcile、NDM maintenance 级联 |
 | 快照与 HTTP | 当前版本快照/恢复/引用核验、HTTP PUT/GET/Range/HEAD/304 |
 
 从 cyfs-ndn 仓库根目录运行库测试：

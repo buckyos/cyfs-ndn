@@ -8,7 +8,8 @@
 use crate::access::*;
 use crate::db::*;
 use crate::error::*;
-use crate::events::{BucketEvent, EventSink, ObjectEventKind};
+use crate::events::{BucketEvent, EventSink, KeyChange};
+use crate::keystate::{self, Guard};
 use crate::types::*;
 use named_store::NamedDataMgr;
 use ndn_lib::{load_named_obj, DirObject, FileObject, ObjId, OBJ_TYPE_DIR, OBJ_TYPE_FILE};
@@ -42,7 +43,7 @@ pub(crate) struct Prepared {
 
 pub(crate) enum Op {
     Put(Prepared),
-    Delete { key: String, version: Option<u64>, if_match: Option<String>, decision: Decision },
+    Delete { key: String, version: Option<u64>, conditions: Conditions, decision: Decision },
 }
 
 /// Side effects collected inside a transaction, applied after commit.
@@ -151,6 +152,7 @@ impl BucketStore {
                             now
                         ],
                     )?;
+                    keystate::create_instance(tx, id, now)?;
                     log::info!("bucket {id} created ({} {})", decl.kind, decl.data_policy);
                 }
                 Err(e) => return Err(e),
@@ -249,6 +251,7 @@ impl BucketStore {
             ] {
                 exec(tx, &format!("DELETE FROM {table} WHERE bucket_id = ?1"), params![id])?;
             }
+            keystate::drop_instance(tx, &bucket.bucket_id)?;
             exec(tx, "DELETE FROM buckets WHERE bucket_id = ?1", params![id])?;
             Ok(())
         })?;
@@ -536,17 +539,32 @@ impl BucketStore {
         validate_key(key)?;
         let bucket = self.bucket(id)?;
         let decision = self.access().authorize(&bucket, caller, Action::Delete, Target::Key(key)).await?;
-        match self.apply(&bucket, caller, vec![Op::Delete { key: key.into(), version, if_match, decision }]).await?.pop() {
+        match self.apply(&bucket, caller, vec![Op::Delete { key: key.into(), version, conditions: Conditions { if_match, ..Default::default() }, decision }]).await?.pop() {
             Some(BatchResult::Delete(r)) => Ok(r),
             _ => Err(BucketError::Internal("delete produced no result".into())),
         }
     }
 
-    /// Deletes on behalf of the system (lifecycle, evicted cache entries).
-    pub(crate) async fn delete_system(&self, bucket: &BucketInfo, key: &str, version: Option<u64>, kind: ObjectEventKind) -> BucketResult<DeleteResult> {
+    /// Deletes a version on behalf of the system (lifecycle).
+    pub(crate) async fn delete_version(&self, bucket: &BucketInfo, key: &str, version: u64) -> BucketResult<DeleteResult> {
+        self.delete_system(bucket, key, Some(version), Conditions::default()).await
+    }
+
+    /// Unbinds the key on behalf of the system (lifecycle, evicted cache entries, a host that checked
+    /// the caller itself) if `version` is still its current one; false when somebody wrote or deleted
+    /// the key since it was looked up.
+    pub async fn delete_current(&self, bucket: &BucketInfo, key: &str, version: u64) -> BucketResult<bool> {
+        match self.delete_system(bucket, key, None, Conditions { if_version: Some(version), ..Default::default() }).await {
+            Ok(r) => Ok(r.deleted),
+            Err(BucketError::PreconditionFailed(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn delete_system(&self, bucket: &BucketInfo, key: &str, version: Option<u64>, conditions: Conditions) -> BucketResult<DeleteResult> {
         let decision = Decision { action: Action::Delete, via: Via::Identity, narrow_prefix: None };
         let caller = Caller::system();
-        let mut out = self.apply_with(bucket, &caller, vec![Op::Delete { key: key.into(), version, if_match: None, decision }], kind).await?;
+        let mut out = self.apply(bucket, &caller, vec![Op::Delete { key: key.into(), version, conditions, decision }]).await?;
         match out.pop() {
             Some(BatchResult::Delete(r)) => Ok(r),
             _ => Err(BucketError::Internal("delete produced no result".into())),
@@ -628,7 +646,7 @@ impl BucketStore {
                 BatchOp::Delete { key, version, if_match } => {
                     validate_key(&key)?;
                     let decision = self.access().authorize(&bucket, caller, Action::Delete, Target::Key(&key)).await?;
-                    Op::Delete { key, version, if_match, decision }
+                    Op::Delete { key, version, conditions: Conditions { if_match, ..Default::default() }, decision }
                 }
             });
         }
@@ -636,10 +654,23 @@ impl BucketStore {
     }
 
     pub(crate) async fn apply(&self, bucket: &BucketInfo, caller: &Caller, ops: Vec<Op>) -> BucketResult<Vec<BatchResult>> {
-        self.apply_with(bucket, caller, ops, ObjectEventKind::ObjectRemoved).await
+        Ok(self.apply_ops(bucket, caller, ops, &[]).await?.0)
     }
 
-    async fn apply_with(&self, bucket: &BucketInfo, caller: &Caller, ops: Vec<Op>, removal: ObjectEventKind) -> BucketResult<Vec<BatchResult>> {
+    /// Applies `ops` only if every key is still as its guard says.
+    pub(crate) async fn apply_guarded(&self, bucket: &BucketInfo, caller: &Caller, ops: Vec<Op>, guards: &[Guard]) -> BucketResult<CommitResult> {
+        let (results, states) = self.apply_ops(bucket, caller, ops, guards).await?;
+        let epoch = states.first().map(|s| s.epoch.clone()).unwrap_or_default();
+        let results = guards
+            .iter()
+            .zip(results)
+            .zip(states)
+            .map(|((g, result), state)| CommitItem { key: g.key.clone(), result, checkpoint: state.checkpoint })
+            .collect();
+        Ok(CommitResult { epoch, results })
+    }
+
+    async fn apply_ops(&self, bucket: &BucketInfo, caller: &Caller, ops: Vec<Op>, guards: &[Guard]) -> BucketResult<(Vec<BatchResult>, Vec<KeyState>)> {
         let _guard = self.lock(&bucket.bucket_id).await;
         // Re-read under the lock: versioning or quota may have changed.
         let bucket = self.bucket(&bucket.bucket_id)?;
@@ -663,17 +694,21 @@ impl BucketStore {
         let outcome = self.db.write(|tx| {
             let mut fx = Effects::default();
             let mut results = Vec::with_capacity(ops.len());
+            for guard in guards {
+                keystate::check_guard(tx, &bucket, guard)?;
+            }
             for op in &ops {
                 results.push(match op {
                     Op::Put(p) => BatchResult::Put(txn_put(tx, &bucket, caller, &actor, p, now, &mut fx)?),
-                    Op::Delete { key, version, if_match, decision } => BatchResult::Delete(txn_delete(
-                        tx, &bucket, caller, &actor, key, *version, if_match.as_deref(), decision, now, removal, &mut fx,
+                    Op::Delete { key, version, conditions, decision } => BatchResult::Delete(txn_delete(
+                        tx, &bucket, caller, &actor, key, *version, conditions, decision, now, &mut fx,
                     )?),
                 });
             }
-            Ok((results, fx))
+            let states = guards.iter().map(|g| keystate::read_key(tx, &bucket, &g.key)).collect::<BucketResult<Vec<_>>>()?;
+            Ok((results, states, fx))
         });
-        let (results, fx) = match outcome {
+        let (results, states, fx) = match outcome {
             Ok(v) => v,
             Err(e) => {
                 for obj in &pinned {
@@ -700,7 +735,7 @@ impl BucketStore {
         self.finish_unpins(&bucket.bucket_id, &fx.unpin).await;
         self.emit(fx.events);
         self.check_quota_warnings(&bucket);
-        Ok(results)
+        Ok((results, states))
     }
 
     fn pin_held(&self, id: &BucketId, obj_id: &str) -> BucketResult<bool> {
@@ -837,7 +872,15 @@ fn apply_delta(tx: &Transaction, id: &BucketId, d: &Delta) -> BucketResult<()> {
     Ok(())
 }
 
-fn next_version(tx: &Transaction, id: &BucketId) -> BucketResult<u64> {
+/// What readers of `key` see changed at `revision`.
+fn key_changed(tx: &Transaction, bucket: &BucketInfo, key: &str, live: bool, revision: u64, now: i64, fx: &mut Effects) -> BucketResult<()> {
+    keystate::record_key(tx, bucket, key, live, revision, now)?;
+    let change = if live { KeyChange::Written } else { KeyChange::Removed };
+    fx.events.push(BucketEvent::KeyChanged { bucket_id: bucket.bucket_id.clone(), key: key.to_string(), change });
+    Ok(())
+}
+
+pub(crate) fn next_version(tx: &Transaction, id: &BucketId) -> BucketResult<u64> {
     exec(tx, "UPDATE buckets SET version_seq = version_seq + 1 WHERE bucket_id = ?1", params![id.to_string()])?;
     Ok(tx.query_row("SELECT version_seq FROM buckets WHERE bucket_id = ?1", params![id.to_string()], |r| r.get::<_, i64>(0))? as u64)
 }
@@ -977,6 +1020,7 @@ fn txn_put(tx: &Transaction, bucket: &BucketInfo, caller: &Caller, actor: &str, 
                 usage: row.version_count,
             }));
         }
+        keystate::check_key_room(tx, bucket, key)?;
     }
     let version = next_version(tx, id)?;
     let mut delta = Delta::default();
@@ -1027,7 +1071,7 @@ fn txn_put(tx: &Transaction, bucket: &BucketInfo, caller: &Caller, actor: &str, 
         }
     }
     apply_delta(tx, id, &delta)?;
-    fx.events.push(BucketEvent::object(ObjectEventKind::ObjectCreated, &b, actor));
+    key_changed(tx, bucket, key, true, version, now, fx)?;
     Ok(PutResult { version, etag: obj_id.to_string(), created: cur.map_or(true, |c| c.is_delete_marker) })
 }
 
@@ -1039,10 +1083,9 @@ fn txn_delete(
     actor: &str,
     key: &str,
     version: Option<u64>,
-    if_match: Option<&str>,
+    conditions: &Conditions,
     decision: &Decision,
     now: i64,
-    removal: ObjectEventKind,
     fx: &mut Effects,
 ) -> BucketResult<DeleteResult> {
     let id = &bucket.bucket_id;
@@ -1052,9 +1095,7 @@ fn txn_delete(
             let Some(cur) = current_binding(tx, id, key)? else {
                 return Ok(DeleteResult { deleted: false, version: None, delete_marker: false });
             };
-            if let Some(m) = if_match {
-                check_conditions(&Conditions { if_match: Some(m.into()), ..Default::default() }, Some(&cur))?;
-            }
+            check_conditions(conditions, Some(&cur))?;
             if cur.is_delete_marker {
                 return Ok(DeleteResult { deleted: false, version: None, delete_marker: false });
             }
@@ -1091,7 +1132,7 @@ fn txn_delete(
                 };
                 insert_binding(tx, &marker)?;
                 delta.versions += 1;
-                fx.events.push(BucketEvent::object(removal, &cur, actor));
+                key_changed(tx, bucket, key, false, v, now, fx)?;
                 DeleteResult { deleted: true, version: Some(v), delete_marker: true }
             } else {
                 exec(tx, "DELETE FROM bindings WHERE bucket_id = ?1 AND key = ?2 AND version = ?3", params![id.to_string(), key, cur.version as i64])?;
@@ -1099,7 +1140,8 @@ fn txn_delete(
                 if let Some(obj) = &cur.obj_id {
                     drop_ref(tx, bucket, obj, cur.size, now, &mut delta, fx)?;
                 }
-                fx.events.push(BucketEvent::object(removal, &cur, actor));
+                let revision = next_version(tx, id)?;
+                key_changed(tx, bucket, key, false, revision, now, fx)?;
                 DeleteResult { deleted: true, version: Some(cur.version), delete_marker: false }
             }
         }
@@ -1107,9 +1149,7 @@ fn txn_delete(
             let Some(row) = version_binding(tx, id, key, v)? else {
                 return Err(BucketError::NoSuchKey(format!("{key} version {v}")));
             };
-            if let Some(m) = if_match {
-                check_conditions(&Conditions { if_match: Some(m.into()), ..Default::default() }, Some(&row))?;
-            }
+            check_conditions(conditions, Some(&row))?;
             if !row.is_delete_marker {
                 existing_rule(bucket, caller, decision, &row)?;
             }
@@ -1127,6 +1167,7 @@ fn txn_delete(
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
+                let revived = matches!(promoted, Some((_, 0, _)));
                 if let Some((pv, marker, size)) = promoted {
                     exec(
                         tx,
@@ -1138,10 +1179,13 @@ fn txn_delete(
                         delta.key_bytes += size;
                     }
                 }
+                if revived || !row.is_delete_marker {
+                    let revision = next_version(tx, id)?;
+                    key_changed(tx, bucket, key, revived, revision, now, fx)?;
+                }
             }
             if let Some(obj) = &row.obj_id {
                 drop_ref(tx, bucket, obj, row.size, now, &mut delta, fx)?;
-                fx.events.push(BucketEvent::object(removal, &row, actor));
             }
             DeleteResult { deleted: true, version: Some(v), delete_marker: row.is_delete_marker }
         }

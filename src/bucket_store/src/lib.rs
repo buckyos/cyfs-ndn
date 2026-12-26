@@ -14,6 +14,7 @@ pub mod db;
 pub mod error;
 pub mod events;
 pub mod http;
+pub mod keystate;
 pub mod lifecycle;
 pub mod ndn_read;
 pub mod quota;
@@ -30,9 +31,10 @@ pub use access::{
     AccessCheck, AccessToken, Action, ActionSet, AllowAll, Caller, DenyAll, Grant, GrantRequest, Grantee, GranteeKind,
     IdentityPolicy, IssuedToken, TokenRequest, Via,
 };
-pub use db::IndexDb;
+pub use db::{IndexDb, INDEX_SCHEMA_VERSION};
 pub use error::{BucketError, BucketResult, QuotaExceeded, QuotaLevel};
-pub use events::{BucketEvent, EventSink, ObjectEventKind};
+pub use events::{BucketEvent, EventSink, KeyChange};
+pub use keystate::{restart_instances, MAX_RECORDED_KEYS};
 pub use lifecycle::LifecycleReport;
 pub use ndn_lib::NdnHint;
 pub use ndn_read::{BadRequest, NdnAccess, NdnRequest};
