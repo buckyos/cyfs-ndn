@@ -793,13 +793,12 @@ fs_meta、buffer 的库和各个 Store 各自开库，不能假设它们在同�
 ```
 1. 新对象在绑定提交之前必须已经受保护: 处于 Store 的新写入保护期（ndm_gc.md §8），
    或者由任务加了临时保护。
-2. 绑定变更的事务同时写入 ref_log: 要新增哪些持有、解除哪些持有，各带持有者。
-3. 提交后由可重放的任务把 ref_log 应用到 Store: 先新增，确认生效，再解除，最后删记录。
-   按持有者幂等，重复应用无害。
-4. 启动时先把没应用完的 ref_log 应用完，再允许 GC 做破坏性回收。
+2. 提交前把新增的持有登记到 Store，登记失败就回滚。
+3. 提交后重新读取已提交的行，释放不再持有的对象。按持有者幂等，重复无害。
+4. 启动时先登记全部已提交的行，再允许 GC 做破坏性回收；随后释放没有对应行的登记。
 ```
 
-在这套登记接通之前，不对承载文件系统数据的 Store 执行驱逐。
+不需要另存 ref_log：元数据行已经说明该持有什么，任何一步中断都只会多出登记，与行对账即可清理。实现见 [ndm_gc.md §6](GC/ndm_gc.md)。
 
 ### 8.4 两个后果
 
@@ -869,7 +868,7 @@ NFSP §8 的错误表在此之上增加会话、权限、策略和扩展类的�
 | 12 | §3.2、§3.3 | 没有 Replace；set_dir 没有只读参数 | 静态 |
 | 13 | §3.4 | 不查存在、只读和活跃写者；一律写 TOMBSTONE；不区分目录与递归 | 静态 |
 | 14 | §3.5 | base 里的名字不能移动；环检测只挡直接自嵌 | `move_base`；静态 |
-| 15 | §3.7 | 没有 inode 回收，被删除和被发布清掉的 inode 成为孤儿行 | 静态 |
+| 15 | §3.7 | 已实现（`detached.rs`）：没有名字的 inode 一小时后回收。读句柄尚未登记，不受保护 | `held_objects_tests` |
 | 16 | §4 | fs_meta 和 Mgr 各合并一次，已删除的 base 项在列举里重新出现；列举会话无 TTL、无上限；INODE 条目逐条点查 | `deleted_entry_stays_hidden`；静态 |
 | 17 | §5.1 | 按 flag 选基线：Cooling 上追加丢掉上一轮，绑定的对象上追加丢掉原内容；读不到块列表时降级为空 | `append_cooling`、`append_object` |
 | 18 | §5.2、§5.3 | flush 原地截断重写，没有代次；可以只凭 inode 关闭，未 flush 的数据丢失而 close 成功 | `close_without_writer_flush`；静态 |
@@ -879,7 +878,7 @@ NFSP §8 的错误表在此之上增加会话、权限、策略和扩展类的�
 | 22 | §6.3 | copy_dir 和 snapshot 只看有没有 obj_id；未发布的目录走到 `unimplemented!()`；快照不只读 | `copy_includes_overlay`、`snapshot_is_read_only` |
 | 23 | §6.4 | finalize_dir 的代码没有启用 | 静态 |
 | 24 | §7 | 没有置位入口，多数写入口不检查 | `snapshot_is_read_only`；静态 |
-| 25 | §8 | 只有 set_file 做 obj_stat 加一；存储层的保活登记没有接入文件系统路径，路径仍在引用的对象会被 GC 回收 | `gc_retains_live_file`（对照 `anchor_control` 通过） |
+| 25 | §8 | 已接入（`anchors.rs`）：每条持有对象的行都在存储层登记。`obj_stat` 尚未删除 | `held_objects_tests` |
 | 26 | §9 | 错误是字符串，调用方按消息文本判断是否可重试 | 静态 |
 
 已通过的对照：`reopen_cooling_control`（单次追加后重开服务可读回）、`move_upper_control`（upper 文件跨目录移动保持 inode 和内容）、`published_copy_control`（干净的已发布目录可复制）、`anchor_control`（手动登记持有后经 GC 仍可读）。
@@ -931,6 +930,6 @@ NFSP §8 的错误表在此之上增加会话、权限、策略和扩展类的�
 ### C.3 确认后需要同步的文档
 
 - [NFSP](NamedFileSystem_Protocol_v0.md)：对 Ops_v3 的章节引用；D2、D3、D4 改为已定；§8 错误表补上 EXISTS、READ_ONLY、NOT_DIR / IS_DIR、NOT_EMPTY、INVALID_MOVE、TOO_MANY_LINKS、LEASE_LOST、PUBLISH_PENDING；`expected_revision` 改为可选；`commit_file` 写明目标已存在时的 Create / Replace。
-- [ndm_gc.md](GC/ndm_gc.md)：§5 的键能表达目录项持有者；六个调用点按 §8.2 对齐；§6 的共享事务前提改为 §8.3 的顺序。
+- [ndm_gc.md](GC/ndm_gc.md)：§5 的键能表达目录项持有者；六个调用点按 §8.2 对齐；§6 的共享事务前提改为 §8.3 的顺序。（已同步。）
 - [E2E 设计稿](../src/cyfs/E2E-Design.md)与[开发计划](../src/cyfs/TODO.md)：依据由 Ops v3 改为 v4；§3.1 的可见性说明指向本文 §5.6。
 - v3 文件头加一行“已被 v4 取代”。

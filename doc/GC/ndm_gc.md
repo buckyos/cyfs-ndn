@@ -19,6 +19,8 @@
 1. `fs_meta` / `ndm` 应该在什么时机调用 `fs_acquire` / `fs_release`；
 2. 如何让这套底层机制与 `fs_meta` 的事务、Overlay 生命周期、以及用户语义对齐。
 
+**实现状态（2026-12-28）：** `fs_meta` 已按本文接通引用保活，代码在 `src/fs_meta/src/anchors.rs` 和 `detached.rs`。原稿要求 `fs_meta` 与 `named_store` 共用一个 sqlite，实现时没有这样做：两边各自开库，改用“先登记、再提交、后释放”加启动对账来保证不误删。§1、§5、§6、§8、§11、§12、§15 已按实现改写，其余章节保留原来的论证。
+
 一句话：
 
 > **`named_store` 负责“对象如何活着 / 如何被回收”；`ndm` 负责“什么时候声明我还持有它”。**
@@ -30,7 +32,7 @@
 1. **把 `fs_meta` 对对象的引用，降落为 `named_store` 可独立判断的本地事实。**
 2. **默认保持家用 NAS 的直觉语义**：文件系统说“我有这个文件”，最终应表现为这条对象链路在本地被完整保护。
 3. **避免 `fs_meta` 运行期参与 GC 判定**：不在候选扫描时 RPC 回调 `fs_meta`。
-4. **共享 sqlite 的单进程阶段保证原子性**：`dentry` 变更与 `fs_acquire` / `fs_release` 同事务提交。
+4. **任何时刻中断都不会少一条 anchor**：新对象先登记再提交绑定，旧对象等提交生效后才释放（§6）。多出来的 anchor 由对账清理。
 5. **明确 P0 / P2 边界**：本次只落地 cache-first + `fs_anchors` + strict cascade；`evicted/NEED_PULL` 另行设计。
 
 ---
@@ -220,109 +222,90 @@ CREATE INDEX fs_anchors_by_obj ON fs_anchors(obj_id);
 
 ## 5. `fs_meta` / `ndm` 的调用点
 
-两个原语：
+### 5.1 一个入口，不在各写路径里分别调用
+
+原稿在六个写路径里分别调用 `fs_acquire` / `fs_release`。漏掉一处就会丢数据，或让空间永远无法回收。实现改为由元数据行推导：
+
+- **行是事实，anchor 跟随行。** `dentries` 里每条指向对象的目录项、`nodes` 里每个非空的对象字段，各对应一条 anchor。
+- SQLite 的 `update_hook` 记下事务写过哪些行。提交时比较这些行在提交前后持有的对象，差集就是要登记和释放的 anchor。
+- 所有提交都经过 `Anchors::commit`（事务）或 `Anchors::write`（单条写入）。写路径只管改行，以后新增写路径也不用另外处理。
+
+`NamedDataMgr` 提供的原语：
 
 ```rust
-pub async fn fs_acquire(
-    &self,
-    obj_id:    &ObjId,
-    inode_id:  u64,
-    field_tag: u32,
-    tx:        Option<&Transaction>,
-) -> NdnResult<()>;
-
-pub async fn fs_release(
-    &self,
-    obj_id:    &ObjId,
-    inode_id:  u64,
-    field_tag: u32,
-    tx:        Option<&Transaction>,
-) -> NdnResult<()>;
-
-pub async fn fs_release_inode(&self, inode_id: u64, tx: Option<&Transaction>)
-    -> NdnResult<usize>;
+async fn fs_acquire_many(&self, anchors: &[FsAnchor]) -> NdnResult<()>;
+async fn fs_release_many(&self, anchors: &[FsAnchor]) -> NdnResult<()>;
+async fn list_fs_anchors(&self, tags: RangeInclusive<u32>, after: Option<&FsAnchor>, limit: usize)
+    -> NdnResult<Vec<FsAnchor>>;
+fn pause_eviction(&self, owner: &str);
+fn resume_eviction(&self, owner: &str);
 ```
 
-### 5.1 六个调用点
+登记和释放都是幂等的。
 
-| # | 位置 | 语义 | 调用 |
-|---|---|---|---|
-| 1 | `handle_set_file` | 新建 / 替换文件 dentry 指向 `content_obj_id` | `fs_acquire(new, inode, FIELD_CONTENT)`；如有旧值，先 / 后对称 `fs_release(old, inode, FIELD_CONTENT)` |
-| 2 | `handle_set_dir` | 目录 dentry 指向 DirObject | `fs_acquire(new, inode, FIELD_DIR)`；替换旧值时 `fs_release(old, ...)` |
-| 3 | `handle_replace_target` | dentry 目标切换（含切 tombstone） | 旧目标 `fs_release(old, ...)`；新目标若是 object 则 `fs_acquire(new, ...)` |
-| 4 | `handle_delete_dentry` | 真删 dentry | `fs_release(target_obj, inode, field)` |
-| 5 | `publish_dir` / Overlay finalize | `linked/finalized` 对象进入 inode 的持久字段 | `fs_acquire(new_final, inode, FIELD_FINALIZED)`；对旧字段做 `fs_release` |
-| 6 | inode 销毁 / orphan inode 清理 | 释放该 inode 上所有对象字段 | `fs_release_inode(inode)` |
+### 5.2 anchor 的键
 
-### 5.2 `field_tag`
+| 持有者 | `inode_id` 填 | 字段 |
+|---|---|---|
+| 指向对象的目录项 | `dentry_id` | `FIELD_ENTRY` = 1 |
+| `nodes.base_obj_id` | `inode_id` | `FIELD_BASE` = 2 |
+| `nodes.linked_obj_id` | `inode_id` | `FIELD_LINKED` = 3 |
+| `nodes.finalized_obj_id` | `inode_id` | `FIELD_FINALIZED` = 4 |
 
-`field_tag` 是小整数枚举，例如：
+- **目录项用 `dentry_id`，不用父目录的 inode。** 同一对象被两个名字引用时是两条 anchor，删掉一个名字不影响另一个。
+- **`field_tag` = `space << 3 | 字段`。** `space` 是每个文件系统自己的随机数，存在 `kv` 表的 `fs_anchor_space`。多个文件系统共用一个 NamedStore 时，inode 编号会重复，靠它区分。
 
-- `FIELD_CONTENT`
-- `FIELD_DIR`
-- `FIELD_BASE`
-- `FIELD_LINKED`
-- `FIELD_FINALIZED`
-
-它只在 `ndm` 侧有业务含义；`named_store` 只把它当幂等键的一部分。
+`named_store` 不解释这两个值，只当作幂等键。
 
 ### 5.3 Tombstone 规则
 
 `tombstone` 本身不持有 obj。
-因此任何“从 object target 切到 tombstone”的路径，必须做一次对旧 obj 的 `fs_release`。
+目录项从对象切到 tombstone 后，这一行不再持有对象，提交时自动释放旧对象。
 
 ### 5.4 Overlay / staged commit
 
-建议对 Overlay 生命周期采用“字段显式 acquire / release”的做法：
+三个对象字段各自持有：字段有值就有 anchor，字段清空就释放。`Working`、`Cooling` 期间 base 一直被持有；`Linked`、`Finalized` 时新对象由各自的字段持有。目前文件 finalize 之后 `base_obj_id` 不会清空，所以重新打开写过的文件，旧 base 会一直保留到 inode 删除。
 
-- `Working`：`base_obj_id` 进入 inode 时，`fs_acquire(base, inode, FIELD_BASE)`；
-- `Cooling`：base 仍被持有；
-- `Linked / Finalized`：新对象写进 inode 对应字段时，先 `fs_acquire(new, inode, FIELD_FINALIZED)`，再在同一事务里 `fs_release(old, inode, FIELD_BASE)`；
-- inode 最终销毁时，`fs_release_inode(inode)`。
+### 5.5 不再有名字的 inode
 
-这样 Overlay 的每一次“对象字段换绑”都具备完全对称的 acquire/release 对。
+删除名字只删目录项，inode 行还在，它的字段仍会持有对象。`detached.rs` 按[操作说明 §3.7](../NamedFileSystem_Ops_v4.md) 回收这些行：没有 `ref_by`、不是根、最近一小时没有改动的 inode，逐层删除目录项和 inode 行，anchor 随行释放。
+
+下面两种情况会跳过，等状态变化后再处理：正在写入（`Working` 或租约有效）；对象内容仍读自缓冲区（`Linked`）。
+
+读句柄没有登记。文件删除满一小时后仍在读的句柄可能读取失败。
 
 ---
 
-## 6. 共享 sqlite：单进程阶段的原子性方案
+## 6. 两个库之间的提交顺序
 
-单进程阶段最稳妥的做法仍然是：`fs_meta` 与 `named_store` 共享同一个 sqlite 文件与同一把写锁。
+`fs_meta` 和每个桶各有自己的 sqlite，一次绑定无法用一个事务同时提交。解决办法是固定顺序，让任何一步中断都只会多出 anchor，不会缺少：
 
-```text
-┌──────────────────────────────────────────────┐
-│                ndm.sqlite                    │
-│                                              │
-│  fs_meta.*   ← nodes / dentries / ...        │
-│  ns.*        ← objects / chunk_items /       │
-│                pins / fs_anchors /           │
-│                incoming_refs / edge_outbox   │
-└──────────────────────────────────────────────┘
-           ▲                      ▲
-           │                      │
-   fs_meta_service         named_store_db
-           └────── 共享 Arc<Mutex<Connection>> ──────┘
-```
+1. **登记。** 事务里的行持有、而已提交的行还没有持有的对象，先在 NamedStore 登记。失败就回滚，绑定不生效。
+2. **提交** `fs_meta` 事务。
+3. **释放。** 重新读取已提交的行，释放不再持有的对象。这里不看 `COMMIT` 的返回值，因为返回错误时也可能已经提交。
 
-这样一来：
+整个过程持有同一把锁，一次只处理一个提交。
 
-- `handle_set_file` 更新 dentry + `fs_acquire` 在同一事务里；
-- `handle_delete_dentry` 删 dentry + `fs_release` 在同一事务里；
-- GC 的 candidate double-check 与并发 acquire/release 自动串行化；
-- 不会出现“`dentry` 已经 commit，但 anchor 还没记上”或反过来的半状态。
+| 中断位置 | 结果 |
+|---|---|
+| 登记之后、提交之前 | 新对象多一条 anchor |
+| 提交之后、释放之前 | 旧对象多一条 anchor |
 
-### 6.1 仍然要接受的异步边界
+两种都由对账清理：逐页列出本文件系统的全部 anchor，释放没有对应行的。因为行就是事实，不需要另外保存引用变更记录。
 
-共享事务只能保证：
+### 6.1 启动对账
 
-- `fs_anchors` 行
-- `fs_anchor_count`
-- `eviction_class`
-- root 的 `children_expanded` 更新
-- 第一层 outbox 入队
+接入 NamedStore 时，旧数据里的行可能还没有 anchor（升级前的库、从备份恢复）。所以：
 
-这些东西一起提交。
+1. 接入时先 `pause_eviction`，这时任何回收都会推迟。
+2. 后台逐页登记全部已提交的行，完成后 `resume_eviction`。失败每 30 秒重试，期间一直不回收。
+3. 再清理没有对应行的 anchor。
 
-它**不能**把跨 bucket 的所有 descendants 也放进同一事务里。因此 outbox 收敛仍然是异步的，这一点不会因为共享 sqlite 而消失。
+暂停只对**同一进程**里的回收有效。如果回收由另一个进程执行，必须等 `fs_meta` 首次登记完成后才能让它处理这个 NamedStore。
+
+### 6.2 仍然要接受的异步边界
+
+登记成功表示：根对象已受保护，第一层引用消息已落盘。其余子对象靠引用消息逐层展开。这期间 GC 看到有未送达的新增引用就不回收，见 [named_store_gc.md](named_store_gc.md) §5.8.1。
 
 ---
 
@@ -338,10 +321,10 @@ pub async fn fs_release_inode(&self, inode_id: u64, tx: Option<&Transaction>)
 ### 7.1 写入阶段
 
 1. `put_object(F)` / `put_object(L)` / `put_chunk(Ci)`：都只是 cache 写入，`eviction_class=0`；
-2. 写入时自动种一条 `Lease` grace pin，防止 root 在 `fs_acquire` 之前被 LRU 抢走；
-3. `handle_set_file(...)` 在共享事务里调用 `fs_acquire(F, inode, FIELD_CONTENT)`；
-4. 事务内：
-   - `fs_anchors(F, inode, FIELD_CONTENT)` 插入；
+2. 刚写入的对象有 24 小时保护期，防止 root 在登记之前被回收；
+3. `handle_set_file(...)` 写目录项，提交前登记 `(F, dentry, FIELD_ENTRY)`；
+4. 登记时在 `F` 所在桶的一个事务里：
+   - `fs_anchors(F, dentry, FIELD_ENTRY)` 插入；
    - `F.fs_anchor_count = 1`；
    - `F.eviction_class = 2`；
    - `reconcile_expand_state(F)` 把 `children_expanded(F)` 置 1，并为 `F -> L` 发 add outbox；
@@ -350,16 +333,14 @@ pub async fn fs_release_inode(&self, inode_id: u64, tx: Option<&Transaction>)
 
 ### 7.2 删除事件
 
-1. `handle_delete_dentry(photo)` 开事务；
-2. 读出 target=`F`、inode、field；
-3. 调 `fs_release(F, inode, FIELD_CONTENT)`；
-4. 事务内：
-   - 删除 `fs_anchors(F, inode, FIELD_CONTENT)`；
+1. `handle_delete_dentry(photo)` 删除目录项；
+2. 提交 `fs_meta` 事务；
+3. 提交后这一行已不存在，释放 `(F, dentry, FIELD_ENTRY)`；
+4. 释放时在 `F` 所在桶的一个事务里：
+   - 删除 `fs_anchors(F, dentry, FIELD_ENTRY)`；
    - `F.fs_anchor_count: 1 -> 0`；
    - 若无别的 pin / incoming，则 `F.eviction_class: 2 -> 0`；
-   - `reconcile_expand_state(F)` 把 `children_expanded(F): 1 -> 0`，为 `F -> L` 发 remove outbox；
-5. 删除 dentry；
-6. commit。
+   - `reconcile_expand_state(F)` 把 `children_expanded(F): 1 -> 0`，为 `F -> L` 发 remove outbox。
 
 ### 7.3 后续异步收敛
 
@@ -384,37 +365,15 @@ pub async fn fs_release_inode(&self, inode_id: u64, tx: Option<&Transaction>)
 
 1. commit 删除事务；
 2. 等 `await_cascade_idle()`；
-3. 再调一次 `forced_gc_until(...)`。
+3. 再调一次 `forced_gc_until(...)`。24 小时内写入或读过的内容仍不会释放。
 
 ---
 
-## 8. 新写入对象的 Grace 保护
+## 8. 新写入对象的保护期
 
-写路径保持 cache-first，不因为 `fs_meta` 的业务时序让 `put_object` 直接变成 cascade 操作。
-因此需要一个短期 `Lease`：
+写入对象和登记 anchor 是两步。中间这段时间靠保护期：对象和 chunk 在最近一次写入、读取或确认存在之后的 24 小时内不会被回收，手动清理也一样（见 [named_store_gc.md](named_store_gc.md) §6）。
 
-```rust
-db.put_object(...);
-db.pin_internal(
-    obj_id,
-    owner = format!("lease:put:{}", uuid),
-    scope = PinScope::Lease,
-    expires_at = now + GRACE_TTL,
-    txn,
-);
-```
-
-`Lease` 的作用：
-
-- 锁住根对象自身；
-- 不 cascade；
-- 对上游 incoming / `fs_acquire` 透明，不会像 `Skeleton` 那样切断展开。
-
-因此：
-
-- `put_object` 到 `fs_acquire` 之间的短窗口有保护；
-- 一旦 `fs_acquire` 成功，grace pin 可主动 drop 或自然过期；
-- 下载 session、临时持有也可以复用 `Lease`。
+原稿让每次写入自动加一条短期 `Lease`。这样每次写入都要多一次 pin 和到期清理，而保护期只看已有的时间列，效果相同。需要保留超过 24 小时又暂不绑定的内容，仍由调用方自己加 `Lease`。
 
 ---
 
@@ -463,26 +422,23 @@ db.pin_internal(
 
 ## 11. 分布式演进路径
 
-未来 `fs_meta` 与 `named_store` 分进程 / 分节点时，共享 sqlite 不再存在。当前设计已经为此留出三件事：
+`fs_meta` 与 `named_store` 分进程 / 分节点时，§6 的顺序仍然成立，因为它本来就不依赖共同的事务：
 
 1. **幂等键**：`fs_anchors` 的主键是 `(obj_id, inode_id, field_tag)`，天然适合重复投递；
-2. **写者侧 outbox**：`fs_meta` 可以在本地事务里同时写 `dentries` 变更与 `fs_outbox(op, obj_id, inode_id, field_tag, lsn)`，后台再推送给 `named_store`；
+2. **登记失败就不提交**：登记改为远程调用后，目标桶离线时绑定会失败，不会留下没有保护的行；
 3. **离线重建**：扫描 `dentries` / `nodes.*_obj_id`，重新生成应有的 `fs_anchors` 集合，再让 `named_store` 侧重算 `fs_anchor_count` 并重放 cascade roots。
 
-因此六个调用点的业务代码不需要改；只需要把 `fs_acquire` / `fs_release` 的底层实现从“共享事务”切成“本地 outbox + 异步投递”。
+需要补上的是暂停回收：它现在只在进程内有效，跨进程时要由回收方确认 `fs_meta` 已完成首次登记。
 
 ---
 
 ## 12. 崩溃恢复
 
-四层恢复保持独立：
+三层恢复彼此独立，都不依赖历史记录：
 
 1. **文件孤儿扫描**：删掉 DB 不认的本地 blob；
-2. **`fs_anchors` 重建**：扫 `dentries` / `nodes.*_obj_id`，恢复 `(obj_id, inode_id, field_tag)` 行集；
-3. **`fs_anchor_count` 重建**：按 `fs_anchors` GROUP BY 重算；
-4. **`incoming_refs + children_expanded` 重建**：清空边表、把 `children_expanded=0`，然后从 recursive pins 与 `SELECT DISTINCT obj_id FROM fs_anchors` 重新展开。
-
-这四者互不混合，互相不依赖隐式历史。
+2. **anchor 对账**（§6.1）：以 `dentries`、`nodes` 的行为准，补上缺少的，释放多余的。`fs_anchor_count` 随 anchor 行一起更新；
+3. **入边和展开标记的修复**：每个 `NamedDataMgr` 首次回收之前，按父对象的当前状态逐个核对，见 [named_store_gc.md](named_store_gc.md) §10.3。
 
 ---
 
@@ -492,8 +448,8 @@ db.pin_internal(
 2. **实现统一 helper**：`recompute_eviction_class`、`reconcile_expand_state`、`upsert_shadow_if_absent`、`has_recursive_pin`、`has_skeleton_pin`。
 3. **改写 `put_object` / `put_chunk`**：保持 O(1) cache 写入 + `Lease` grace pin。
 4. **实现 `pin` / `unpin` / `fs_acquire` / `fs_release` / `apply_edge`**，全部走同一个状态机。
-5. **接入 shared sqlite**：让 `fs_meta_service` 的事务能把 `fs_acquire` / `fs_release` 带进去。
-6. **替换六个写路径**：删 `obj_stat`，在 `handle_set_file` / `set_dir` / `replace_target` / `delete_dentry` / finalize / inode destroy 上全部接通 acquire/release。
+5. **接通 `fs_meta`**：所有提交经过 `Anchors`，按 §6 的顺序登记和释放，启动时对账。
+6. **回收没有名字的 inode**（§5.5）。
 7. **补后台任务**：outbox sender、LRU flusher、迁移 worker。
 8. **最后才考虑 P2**：`evicted / NEED_PULL`。
 
@@ -507,7 +463,7 @@ db.pin_internal(
 | `src/named_store/src/local_store.rs` | `put_*` 改成 O(1) cache 写入 + `Lease`；实现 `pin` / `unpin` / `fs_acquire` / `fs_release` / `apply_edge`；`Skeleton` 改成硬屏障语义 |
 | `src/named_store/src/ndm.rs` | 增加 sender / flusher / migration worker；暴露 `await_cascade_idle()` |
 | `src/ndn-lib/...` | `HasRefs` trait 与 `parse_obj_refs`；`SameAs` 返回 `[chunk_list_id]` |
-| `src/fs_meta/src/fs_meta_service.rs` | 删除 `obj_stat` 相关表与 handler；六个写路径接入 `fs_acquire` / `fs_release`，事务共享 |
+| `src/fs_meta/src/fs_meta_service.rs`、`anchors.rs`、`detached.rs` | 所有提交经 `Anchors` 登记和释放；启动对账；回收没有名字的 inode。`obj_stat` 尚未删除 |
 | `src/cyfs-lib/src/fsmeta_client.rs` | 删除 `obj_stat_*` API；加入必要的 `fs_acquire/release` 客户端能力（若跨进程）；暴露 `fs_anchor_state` 读接口给 UI 层 |
 | `src/cyfs/src/named_file_mgr.rs` | finalize 路径接 `fs_acquire`；`erase_obj_by_id` 在 P0 禁用或只允许纯 cache 对象；按需调用 `await_cascade_idle()` + `forced_gc_until()`；把 `fs_anchor_state` 的 `Pending`/`Materializing` 透给上层 UI |
 
@@ -517,8 +473,8 @@ db.pin_internal(
 
 在底层文档的不变量之上，`ndm` 侧再追加四条：
 
-1. 任一 `dentry` / `inode field` 的 object 变更，都必须与对应的 `fs_acquire` / `fs_release` 在**同一事务**提交；
-2. 对同一个 `(obj_id, inode_id, field_tag)`，`fs_acquire` / `fs_release` 必须完全对称；
+1. 任一 `dentry` / `inode field` 换绑对象，必须**先登记新对象、再提交、最后释放旧对象**（§6）。任何时刻，已提交的行所指的对象都有 anchor；
+2. `fs_meta` 对 `nodes` / `dentries` 的写入必须经过 `Anchors::commit` 或 `Anchors::write`；
 3. 用户可见的“删除后释放空间”若依赖整棵子树收敛，则必须显式等待 `await_cascade_idle()`，不能把“root 已 release”误当成“所有 descendants 已可回收”。
 4. 上层 UI 在 P0 对 "这个文件 / 目录是不是已经到本地了" 的判断**只能**读 `fs_anchor_state(obj, inode, field)` 返回的 `Pending` / `Materializing`（见 `named_store_gc.md` §5.9），这只回答 root 对象自身是否落地；"整棵子树是否已完整物化"在 P0 没有 per-anchor 答案，只能通过全局 `await_cascade_idle()` 做粗粒度等待。这一语义落差必须在 UI 设计时显式表达，不允许把 `Materializing` 渲染成 "已离线"。
 

@@ -3,9 +3,13 @@
 
 pub mod fs_meta_service;
 
+mod anchors;
 mod background;
+mod detached;
 mod list_cache;
 mod path_resolve_cache;
 
 #[cfg(test)]
 mod fs_meta_service_tests;
+#[cfg(test)]
+mod held_objects_tests;

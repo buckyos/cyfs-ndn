@@ -1899,6 +1899,8 @@ mod tests {
         let (svc, _tmp) = create_test_service();
         let ctx = dummy_ctx();
 
+        // Not expired: the periodic cleanup clears expired leases.
+        let expires_at = crate::fs_meta_service::unix_timestamp() + 3600;
         let node = NodeRecord {
             inode_id: 903,
             ref_by: None,
@@ -1912,7 +1914,7 @@ mod tests {
             meta: None,
             lease_client_session: Some(ClientSessionId("session-x".to_string())),
             lease_seq: Some(5),
-            lease_expire_at: Some(9999999),
+            lease_expire_at: Some(expires_at),
         };
 
         svc.handle_set_inode(node, None, ctx.clone()).await.unwrap();
@@ -1923,7 +1925,7 @@ mod tests {
             Some(ClientSessionId("session-x".to_string()))
         );
         assert_eq!(fetched.lease_seq, Some(5));
-        assert_eq!(fetched.lease_expire_at, Some(9999999));
+        assert_eq!(fetched.lease_expire_at, Some(expires_at));
     }
 
     // ==================== Dentry with ObjId Target ====================

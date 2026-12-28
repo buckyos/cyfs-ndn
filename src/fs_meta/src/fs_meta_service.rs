@@ -18,20 +18,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::anchors::{Anchors, TouchedRows};
 use crate::background::BackgroundMgr;
+use crate::detached::{remove_detached, DETACHED_GRACE_SECS};
 use crate::list_cache::ListCache;
 use crate::path_resolve_cache::{PathResolveCache, PathResolveTerminalValue};
 
-const NODE_STATE_DIR_NORMAL: i64 = 0;
-const NODE_STATE_DIR_OVERLAY: i64 = 1;
-const NODE_STATE_WORKING: i64 = 2;
-const NODE_STATE_COOLING: i64 = 3;
-const NODE_STATE_LINKED: i64 = 4;
+pub(crate) const NODE_STATE_DIR_NORMAL: i64 = 0;
+pub(crate) const NODE_STATE_DIR_OVERLAY: i64 = 1;
+pub(crate) const NODE_STATE_WORKING: i64 = 2;
+pub(crate) const NODE_STATE_COOLING: i64 = 3;
+pub(crate) const NODE_STATE_LINKED: i64 = 4;
 const NODE_STATE_FINALIZED: i64 = 5;
 const NODE_STATE_FILE_NORMAL: i64 = 6;
 
-const DENTRY_TARGET_INODE: i64 = 0;
-const DENTRY_TARGET_OBJ: i64 = 1;
+pub(crate) const DENTRY_TARGET_INODE: i64 = 0;
+pub(crate) const DENTRY_TARGET_OBJ: i64 = 1;
 const DENTRY_TARGET_TOMBSTONE: i64 = 2;
 const DENTRY_TARGET_SYMLINK: i64 = 3;
 
@@ -74,6 +76,8 @@ const WRITE_LEASE_TTL_SECS: u64 = 300;
 const WRITE_LEASE_CLEANUP_INTERVAL_SECS: u64 = 30;
 #[cfg(test)]
 const WRITE_LEASE_CLEANUP_INTERVAL_SECS: u64 = 1;
+/// How often objects left registered and inodes without a name are looked for.
+const UPKEEP_INTERVAL_SECS: u64 = 30;
 
 #[derive(Clone)]
 struct TxnEntry {
@@ -89,6 +93,9 @@ struct TxnEntry {
 
     /// Dentry edges touched in this transaction (for cache invalidation on commit)
     touched_edges: Arc<Mutex<HashSet<(IndexNodeId, String)>>>,
+
+    /// Rows written in this transaction; what they hold is registered on commit
+    touched_rows: TouchedRows,
 }
 
 /// Tracks one in-flight transaction operation and decrements counter on drop.
@@ -254,7 +261,7 @@ async fn rollback_txn_by_arcs(
 
 pub struct FSMetaService {
     db_path: String,
-    conn: Arc<Mutex<Connection>>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
     txns: Arc<Mutex<HashMap<String, TxnEntry>>>,
     root_inode: IndexNodeId,
     txn_seq: AtomicU64,
@@ -272,6 +279,10 @@ pub struct FSMetaService {
     fb_service: Option<Arc<dyn FileBufferService>>,
     /// Named store manager for resolving base DirObject children
     store_mgr: Option<Arc<NamedDataMgr>>,
+    /// Registers the objects this file system holds in the named store
+    pub(crate) anchors: Arc<Anchors>,
+    /// Handle to stop the upkeep of `anchors` and of detached inodes on drop
+    upkeep_handle: Option<tokio::task::JoinHandle<()>>,
     /// Background task manager for deferred operations (finalize/lazy migration)
     background_mgr: Arc<Mutex<BackgroundMgr>>,
 }
@@ -293,10 +304,11 @@ impl FSMetaService {
                 | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
         )
         .map_err(|e| RPCErrors::ReasonError(format!("open db failed: {}", e)))?;
-        Self::init_connection(&conn)?;
+        init_connection(&conn)?;
         Self::check_schema(&conn)?;
         Self::create_schema(&conn)?;
         let root_inode = Self::ensure_root_dir(&conn)?;
+        let anchors = Arc::new(Anchors::open(&db_path, tokio::runtime::Handle::current())?);
         let conn = Arc::new(Mutex::new(conn));
 
         let txns = Arc::new(Mutex::new(HashMap::new()));
@@ -318,6 +330,8 @@ impl FSMetaService {
             instance: None,
             fb_service: None,
             store_mgr: None,
+            anchors,
+            upkeep_handle: None,
             background_mgr: Arc::new(Mutex::new(BackgroundMgr::default())),
         })
     }
@@ -330,14 +344,68 @@ impl FSMetaService {
     ) -> Self {
         self.instance = Some(instance);
         self.fb_service = Some(buffer);
+        self.start_upkeep();
         self
     }
 
-    /// Set named store manager for DirObject child resolution.
+    /// Set the named store: base DirObject children are read from it, and what
+    /// this file system holds is protected in it. Eviction through this manager
+    /// waits until everything held is registered.
     pub fn with_named_store(mut self, store_mgr: Arc<NamedDataMgr>) -> Self {
         debug!("fsmeta configured named_store manager");
+        self.anchors.attach(store_mgr.clone());
         self.store_mgr = Some(store_mgr);
+        self.start_upkeep();
         self
+    }
+
+    /// Registers what is held once, then keeps looking for objects left
+    /// registered and for inodes no entry points to.
+    fn start_upkeep(&mut self) {
+        if let Some(handle) = self.upkeep_handle.take() {
+            handle.abort();
+        }
+        if self.store_mgr.is_none() {
+            return;
+        }
+        let (anchors, conn, buffer, root) = (
+            self.anchors.clone(),
+            self.conn.clone(),
+            self.fb_service.clone(),
+            self.root_inode,
+        );
+        let runtime = anchors.runtime().clone();
+        self.upkeep_handle = Some(runtime.spawn(async move {
+            let mut registered = false;
+            let mut interval = tokio::time::interval(Duration::from_secs(UPKEEP_INTERVAL_SECS));
+            loop {
+                interval.tick().await;
+                let step = anchors.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    if !registered {
+                        step.register_all()?;
+                    }
+                    step.release_leftovers()
+                })
+                .await;
+                match result {
+                    Ok(Ok(())) => registered = true,
+                    Ok(Err(e)) => {
+                        warn!("fsmeta: registering held objects failed, will retry: {}", e);
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!("fsmeta: registering held objects was interrupted: {}", e);
+                        continue;
+                    }
+                }
+                let removed =
+                    remove_detached(&conn, &anchors, buffer.as_ref(), root, DETACHED_GRACE_SECS);
+                if let Err(e) = removed.await {
+                    warn!("fsmeta: removing detached inodes failed: {}", e);
+                }
+            }
+        }));
     }
 
     /// Start a background task that periodically cleans up stale transactions
@@ -476,16 +544,6 @@ impl FSMetaService {
             )
             .map_err(map_db_err)?;
         Ok(reclaimed)
-    }
-
-    fn init_connection(conn: &Connection) -> Result<(), RPCErrors> {
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;",
-        )
-        .map_err(|e| RPCErrors::ReasonError(format!("pragma failed: {}", e)))?;
-        Ok(())
     }
 
     fn create_schema(conn: &Connection) -> Result<(), RPCErrors> {
@@ -699,6 +757,20 @@ impl FSMetaService {
         }
     }
 
+    /// Like `with_conn`, for writes that change which objects a row names: outside
+    /// a transaction they get one of their own, committed through `anchors`.
+    async fn write_conn<T, F>(&self, txid: Option<&str>, f: F) -> Result<T, RPCErrors>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, RPCErrors> + Send + 'static,
+    {
+        if txid.is_some() {
+            return self.with_conn(txid, f).await;
+        }
+        let anchors = self.anchors.clone();
+        self.with_conn(None, move |conn| anchors.write(conn, f)).await
+    }
+
     fn open_txn_connection(db_path: &str) -> Result<Connection, RPCErrors> {
         let conn = Connection::open_with_flags(
             db_path,
@@ -707,7 +779,7 @@ impl FSMetaService {
                 | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
         )
         .map_err(|e| RPCErrors::ReasonError(format!("open txn db failed: {}", e)))?;
-        Self::init_connection(&conn)?;
+        init_connection(&conn)?;
         // Use BEGIN IMMEDIATE to acquire write lock early, avoiding mid-transaction SQLITE_BUSY
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| RPCErrors::ReasonError(format!("begin txn failed: {}", e)))?;
@@ -2190,7 +2262,7 @@ impl FSMetaService {
         }
 
         let result = self
-            .with_conn(txid.as_deref(), move |conn| {
+            .write_conn(txid.as_deref(), move |conn| {
                 let removed = conn
                     .execute("DELETE FROM nodes WHERE inode_id = ?1", params![id as i64])
                     .map_err(map_db_err)?;
@@ -2220,6 +2292,9 @@ impl Drop for FSMetaService {
             handle.abort();
         }
         if let Some(handle) = self.lease_cleanup_handle.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.upkeep_handle.take() {
             handle.abort();
         }
     }
@@ -2462,6 +2537,7 @@ impl cyfs::FsMetaHandler for FSMetaService {
             .await
             .map_err(|e| RPCErrors::ReasonError(format!("open txn task failed: {}", e)))??;
 
+        let touched_rows = TouchedRows::watch(&conn);
         let now = Instant::now();
         let entry = TxnEntry {
             conn: Arc::new(Mutex::new(conn)),
@@ -2470,6 +2546,7 @@ impl cyfs::FsMetaHandler for FSMetaService {
             closing: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(AtomicU64::new(0)),
             touched_edges: Arc::new(Mutex::new(HashSet::new())),
+            touched_rows,
         };
 
         self.txns
@@ -2512,7 +2589,7 @@ impl cyfs::FsMetaHandler for FSMetaService {
         _ctx: RPCContext,
     ) -> Result<(), RPCErrors> {
         let inode_id = node.inode_id;
-        let result = self.with_conn(txid.as_deref(), move |conn| {
+        let result = self.write_conn(txid.as_deref(), move |conn| {
             let cols = Self::node_state_cols(&node.state);
             let now = unix_timestamp() as i64;
             let meta_json = node
@@ -2599,7 +2676,7 @@ impl cyfs::FsMetaHandler for FSMetaService {
         _ctx: RPCContext,
     ) -> Result<(), RPCErrors> {
         let result = self
-            .with_conn(txid.as_deref(), move |conn| {
+            .write_conn(txid.as_deref(), move |conn| {
                 let new_cols = Self::node_state_cols(&new_state);
                 let old_cols = Self::node_state_cols(&old_state);
                 let now = unix_timestamp() as i64;
@@ -2691,7 +2768,7 @@ impl cyfs::FsMetaHandler for FSMetaService {
         _ctx: RPCContext,
     ) -> Result<IndexNodeId, RPCErrors> {
         let requested_inode_id = node.inode_id;
-        let result = self.with_conn(txid.as_deref(), move |conn| {
+        let result = self.write_conn(txid.as_deref(), move |conn| {
             let cols = Self::node_state_cols(&node.state);
             let now = unix_timestamp() as i64;
             let meta_json = node
@@ -2922,7 +2999,7 @@ impl cyfs::FsMetaHandler for FSMetaService {
     ) -> Result<(), RPCErrors> {
         let name_for_invalidate = name.clone();
         let changed = self
-            .with_conn(txid.as_deref(), move |conn| {
+            .write_conn(txid.as_deref(), move |conn| {
             conn.execute_batch("SAVEPOINT fsmeta_create_dentry")
                 .map_err(map_db_err)?;
             let result = (|| -> Result<bool, RPCErrors> {
@@ -3070,7 +3147,7 @@ impl cyfs::FsMetaHandler for FSMetaService {
     ) -> Result<(), RPCErrors> {
         let name_for_invalidate = name.clone();
         let changed = self
-            .with_conn(txid.as_deref(), move |conn| {
+            .write_conn(txid.as_deref(), move |conn| {
                 conn.execute_batch("SAVEPOINT fsmeta_delete_dentry")
                     .map_err(map_db_err)?;
                 let result = (|| -> Result<bool, RPCErrors> {
@@ -3193,7 +3270,7 @@ impl cyfs::FsMetaHandler for FSMetaService {
     ) -> Result<(), RPCErrors> {
         let name_for_invalidate = name.clone();
         let changed = self
-            .with_conn(txid.as_deref(), move |conn| {
+            .write_conn(txid.as_deref(), move |conn| {
                 conn.execute_batch("SAVEPOINT fsmeta_replace_target")
                     .map_err(map_db_err)?;
                 let result = (|| -> Result<bool, RPCErrors> {
@@ -3438,24 +3515,25 @@ impl cyfs::FsMetaHandler for FSMetaService {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        // Step 3: Execute COMMIT
+        // Step 3: COMMIT, with the objects held by the new rows registered first
         let conn = entry.conn.clone();
+        let anchors = self.anchors.clone();
+        let touched_rows = entry.touched_rows.clone();
         let commit_result = tokio::task::spawn_blocking(move || {
             let conn_guard = conn
                 .lock()
                 .map_err(|e| RPCErrors::ReasonError(format!("conn lock poisoned: {}", e)))?;
-            conn_guard
-                .execute_batch("COMMIT")
-                .map_err(|e| RPCErrors::ReasonError(format!("commit failed: {}", e)))
+            anchors.commit(&conn_guard, &touched_rows)
         })
         .await
-        .map_err(|e| RPCErrors::ReasonError(format!("commit join failed: {}", e)))??;
+        .map_err(|e| RPCErrors::ReasonError(format!("commit join failed: {}", e)))?;
 
-        // Step 4: Remove from map only after successful commit
+        // Step 4: Remove from map. A failed commit was rolled back.
         self.txns
             .lock()
             .map_err(|e| RPCErrors::ReasonError(format!("txns lock poisoned: {}", e)))?
             .remove(&txid);
+        commit_result?;
 
         // Step 5: Invalidate resolve_path cache entries affected by this txn
         let edges: Vec<(IndexNodeId, String)> = entry
@@ -3474,7 +3552,7 @@ impl cyfs::FsMetaHandler for FSMetaService {
         }
 
         info!("fsmeta write commit transaction: txid={}", txid);
-        Ok(commit_result)
+        Ok(())
     }
 
     async fn handle_rollback(
@@ -4608,7 +4686,17 @@ struct NodeStateCols {
     finalized_at: Option<u64>,
 }
 
-fn unix_timestamp() -> u64 {
+pub(crate) fn init_connection(conn: &Connection) -> Result<(), RPCErrors> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;",
+    )
+    .map_err(|e| RPCErrors::ReasonError(format!("pragma failed: {}", e)))?;
+    Ok(())
+}
+
+pub(crate) fn unix_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -4652,7 +4740,7 @@ fn obj_id_to_blob(obj_id: &ObjId) -> Vec<u8> {
     obj_id.to_bytes()
 }
 
-fn obj_id_from_blob(blob: Vec<u8>) -> Result<ObjId, RPCErrors> {
+pub(crate) fn obj_id_from_blob(blob: Vec<u8>) -> Result<ObjId, RPCErrors> {
     ObjId::from_bytes(&blob)
         .map_err(|e| RPCErrors::ReasonError(format!("invalid obj_id bytes: {}", e)))
 }
@@ -4717,7 +4805,7 @@ fn parse_dentry(row: &rusqlite::Row<'_>) -> Result<DentryRecord, RPCErrors> {
     })
 }
 
-fn map_db_err(err: rusqlite::Error) -> RPCErrors {
+pub(crate) fn map_db_err(err: rusqlite::Error) -> RPCErrors {
     warn!("fsmeta db error: {}", err);
     RPCErrors::ReasonError(format!("db error: {}", err))
 }
