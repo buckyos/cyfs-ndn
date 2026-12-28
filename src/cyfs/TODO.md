@@ -41,7 +41,7 @@
 - [ ] 查清 `test_node_with_lease_info` 的偶发失败。评审首轮遇到一次，单跑 5 次均通过；它写入固定的过期时间戳，可能与租约清理任务竞争。与稳定复现的 `resume_expired_writer` 分开处理。
 - [ ] 核对并补齐 `set_file_with_body`、`copy_dir`、snapshot 等公开 API 中的占位实现；未支持能力返回明确错误，不能触发 `unimplemented!()` panic。
 - [ ] 单独记录自动生命周期尚未接通的现状：Linked/finalize 问题已能显式调用复现，不能误写成当前后台已经自动执行该流程。
-- [ ] 在 M3 的引用保活接通前，不对承载文件系统数据的 Store 执行 GC 驱逐。`gc_retains_live_file` 表明路径仍在引用的对象会被 `maintenance_round` 回收。本仓库内只有测试调用它；BuckyOS 的 nfs_server 已经周期执行，手动 GC 一定驱逐，文件系统数据接入同一个 NamedDataMgr 之前必须先完成保活。
+- [x] 在 M3 的引用保活接通前，不对承载 CYFS 文件系统数据的 Store 启用 GC 驱逐。（引用保活已接通。）`gc_retains_live_file` 在 CYFS 独立测试中复现了活文件对象被驱逐。当前 nfs-server 的普通文件仍由宿主机本地文件系统存储。NamedStore 的后台和手动清理另见 [GC 的 P0 修复清单](../../doc/GC/TODO.md)。
 
 ## M1：单机原生链路的语义、持久化与成本
 
@@ -134,8 +134,14 @@
 
 ### 引用保活与回收
 
-- [ ] **P0** 文件系统的路径绑定在存储层登记保护引用（`fs_acquire / fs_release`）。活文件、Base、直接对象目录项、保留快照和在途任务都是引用根。fs_meta、buffer DB 和各 Store 各自开库，不能依赖一个事务同时提交：先临时保护新根，再提交绑定和可重放的引用变更记录，确认新引用生效后才解除旧保护。验收：`gc_retains_live_file`。
-- [ ] **P0** 按目录项登记直接对象引用，或在最后一条绑定消失时才释放。同一对象被两条路径引用时，删除其一不能解除另一条的保护。覆盖双路径、旧快照仍在、释放最后一个引用、跨 Store 子引用传播和中断恢复；启动对账未完成时暂停破坏性回收。
+NamedStore 一侧的保护（投递期间、同一布局内的消息乱序、`SameAs` 级联）已按 [GC 的 P0 修复清单](../../doc/GC/TODO.md) 完成。
+
+- [x] **P0** 文件系统的路径绑定在存储层登记保护引用（`fs_acquire / fs_release`）。活文件、Base、直接对象目录项、保留快照和在途任务都是引用根。fs_meta、buffer DB 和各 Store 各自开库，不能依赖一个事务同时提交：先临时保护新根，再提交绑定和可重放的引用变更记录，确认新引用生效后才解除旧保护。验收：`gc_retains_live_file`。
+  - 结果：先登记新对象，再提交绑定，最后释放旧对象。没有另存引用变更记录，因为元数据行本身就说明该持有什么，中断后与行对账即可。在途任务靠 24 小时保护期。做法见 [ndm_gc.md §5～§6](../../doc/GC/ndm_gc.md)，用例见 `src/fs_meta/src/held_objects_tests.rs`。
+- [x] **P0** 按目录项登记直接对象引用，或在最后一条绑定消失时才释放。同一对象被两条路径引用时，删除其一不能解除另一条的保护。覆盖双路径、旧快照仍在、释放最后一个引用、跨 Store 子引用传播和中断恢复；启动对账未完成时暂停破坏性回收。
+  - 结果：以 `dentry_id` 为键登记。名字删除后留下的 inode 由后台回收，它持有的对象随之释放。
+- [ ] **P1** 打开的读句柄登记会话保护（[Ops v4 §8.1](../../doc/NamedFileSystem_Ops_v4.md)）。现在文件删除一小时后，仍在读它的句柄可能读取失败。
+- [ ] **P1，GC 由其他进程执行时** 暂停回收只在本进程内有效。旧数据首次接入时，其他进程要等 `fs_meta` 登记完成才能回收。
 
 入口：[GC 设计](../../doc/GC/ndm_gc.md)、[store_db.rs](../named_store/src/store_db.rs)、[ndm.rs](../named_store/src/ndm.rs)、[fs_meta_service.rs](../fs_meta/src/fs_meta_service.rs)。
 
