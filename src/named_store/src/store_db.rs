@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,6 +21,9 @@ const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 // commit back-to-back release the lock for only microseconds, so such a waiter
 // can starve for the whole budget. Retry at ~1ms (jittered) instead.
 const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Other writers get their turn between two transactions of a long list of anchors.
+const ANCHORS_PER_TRANSACTION: usize = 500;
 
 thread_local! {
     // Deadline of the write call running on this thread. SQLite invokes the
@@ -92,7 +95,7 @@ impl Drop for WriteAdmission<'_> {
 
 /// IMMEDIATE transaction holding write admission. Fields drop in declaration
 /// order, so an uncommitted transaction rolls back before the gate is passed on.
-struct WriteTransaction<'a> {
+pub(crate) struct WriteTransaction<'a> {
     tx: Transaction<'a>,
     _admission: WriteAdmission<'a>,
 }
@@ -122,11 +125,19 @@ fn db_error(error: rusqlite::Error) -> NdnError {
     }
 }
 
+/// Edge messages carry an epoch for a multi-node layout; there is one so far.
+const EDGE_EPOCH: i64 = 1;
+
 fn unix_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Latest time of use at which an item is out of a grace period.
+fn grace_deadline(grace_secs: u64) -> i64 {
+    unix_timestamp().saturating_sub(grace_secs) as i64
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -328,6 +339,9 @@ impl ChunkItem {
 
 pub struct NamedLocalStoreDB {
     pub db_path: String,
+    /// The file itself, whatever path it was opened by: the order in which
+    /// several databases are locked together.
+    canonical_path: PathBuf,
     conn: Mutex<Connection>,
     write_gate: Arc<WriteGate>,
 }
@@ -348,8 +362,10 @@ impl NamedLocalStoreDB {
             .map_err(db_error)?;
 
         let write_gate = shared_write_gate(&db_path);
+        let canonical_path = std::fs::canonicalize(&db_path).unwrap_or_else(|_| PathBuf::from(&db_path));
         let db = Self {
             db_path,
+            canonical_path,
             conn: Mutex::new(conn),
             write_gate,
         };
@@ -361,7 +377,10 @@ impl NamedLocalStoreDB {
     /// this process, then let SQLite's busy handler wait for other processes,
     /// both within one WRITE_LOCK_TIMEOUT budget. Every write must hold this.
     fn admit_writer(&self) -> NdnResult<WriteAdmission<'_>> {
-        let deadline = Instant::now() + WRITE_LOCK_TIMEOUT;
+        self.admit_writer_until(Instant::now() + WRITE_LOCK_TIMEOUT)
+    }
+
+    fn admit_writer_until(&self, deadline: Instant) -> NdnResult<WriteAdmission<'_>> {
         let guard = self
             .write_gate
             .try_lock_until(deadline)
@@ -379,7 +398,15 @@ impl NamedLocalStoreDB {
         &'a self,
         conn: &'a mut Connection,
     ) -> NdnResult<WriteTransaction<'a>> {
-        let admission = self.admit_writer()?;
+        self.write_transaction_until(conn, Instant::now() + WRITE_LOCK_TIMEOUT)
+    }
+
+    fn write_transaction_until<'a>(
+        &'a self,
+        conn: &'a mut Connection,
+        deadline: Instant,
+    ) -> NdnResult<WriteTransaction<'a>> {
+        let admission = self.admit_writer_until(deadline)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
@@ -387,6 +414,34 @@ impl NamedLocalStoreDB {
             tx,
             _admission: admission,
         })
+    }
+
+    /// Runs `f` with an open write transaction on every database, so that it
+    /// sees one state of all of them that no writer in any process can change
+    /// meanwhile. Transactions are given in the order of `dbs`.
+    ///
+    /// The commits are not atomic together: `f` must leave each database
+    /// correct on its own, and a caller repeats the whole call on error.
+    pub(crate) fn write_all<R>(
+        dbs: &[&NamedLocalStoreDB],
+        f: impl FnOnce(&[WriteTransaction<'_>]) -> NdnResult<R>,
+    ) -> NdnResult<R> {
+        // Every caller locks in the same order, hence never waits in a circle.
+        let mut order: Vec<usize> = (0..dbs.len()).collect();
+        order.sort_by(|a, b| dbs[*a].canonical_path.cmp(&dbs[*b].canonical_path));
+        let mut conns: Vec<_> = order.iter().map(|i| dbs[*i].conn.lock().unwrap()).collect();
+        let deadline = Instant::now() + WRITE_LOCK_TIMEOUT;
+        let mut txs = Vec::with_capacity(dbs.len());
+        for (i, conn) in order.iter().zip(conns.iter_mut()) {
+            txs.push((*i, dbs[*i].write_transaction_until(conn, deadline)?));
+        }
+        txs.sort_by_key(|(i, _)| *i);
+        let txs: Vec<_> = txs.into_iter().map(|(_, tx)| tx).collect();
+        let result = f(&txs)?;
+        for tx in txs {
+            tx.commit().map_err(db_error)?;
+        }
+        Ok(result)
     }
 
     fn init_tables(&self) -> NdnResult<()> {
@@ -503,86 +558,94 @@ impl NamedLocalStoreDB {
     // ================================================================
 
     pub fn set_chunk_item(&self, chunk_item: &ChunkItem) -> NdnResult<()> {
-        let conn = self.conn.lock().unwrap();
-        let _admission = self.admit_writer()?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = self.write_transaction(&mut conn)?;
+        Self::set_chunk_item_tx(&tx, chunk_item)?;
+        tx.commit().map_err(db_error)
+    }
 
-        match &chunk_item.chunk_state {
-            ChunkStoreState::LocalLink(local_info) => {
-                let local_info_str = serde_json::to_string(local_info).unwrap();
-                conn.execute(
-                    "INSERT OR REPLACE INTO chunk_items
-                    (chunk_id, chunk_size, chunk_state, local_path, local_info,
-                     create_time, update_time, state, owned_bytes, logical_size)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'present', 0, ?2)",
-                    params![
-                        chunk_item.chunk_id.to_string(),
-                        chunk_item.chunk_size as i64,
-                        chunk_item.chunk_state,
-                        local_info.path,
-                        local_info_str,
-                        chunk_item.create_time as i64,
-                        chunk_item.update_time as i64,
-                    ],
-                )
-                .map_err(|e| {
-                    warn!("NamedLocalStoreDB: insert chunk failed! {}", e);
-                    db_error(e)
-                })?;
+    pub(crate) fn set_chunk_item_tx(tx: &Transaction, chunk_item: &ChunkItem) -> NdnResult<()> {
+        let chunk_id = chunk_item.chunk_id.to_string();
+        let (local_path, local_info, state, owned_bytes) = match &chunk_item.chunk_state {
+            ChunkStoreState::LocalLink(info) => (
+                Some(info.path.clone()),
+                Some(serde_json::to_string(info).map_err(|e| NdnError::Internal(e.to_string()))?),
+                "present",
+                0,
+            ),
+            ChunkStoreState::SameAs(list_id) => (None, Some(list_id.to_string()), "present", 0),
+            ChunkStoreState::Completed => (None, None, "present", chunk_item.chunk_size as i64),
+            _ => (None, None, "new", 0),
+        };
+        let mapped_before = Self::same_as_target_tx(tx, &chunk_id)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO chunk_items
+             (chunk_id, chunk_size, chunk_state, local_path, local_info,
+              create_time, update_time, state, owned_bytes, logical_size)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?2)",
+            params![
+                chunk_id,
+                chunk_item.chunk_size as i64,
+                chunk_item.chunk_state,
+                local_path,
+                local_info,
+                chunk_item.create_time as i64,
+                chunk_item.update_time as i64,
+                state,
+                owned_bytes,
+            ],
+        )
+        .map_err(|e| {
+            warn!("NamedLocalStoreDB: insert chunk failed! {}", e);
+            db_error(e)
+        })?;
+        Self::same_as_changed_tx(tx, &chunk_item.chunk_id.to_obj_id(), mapped_before)
+    }
+
+    /// The chunk list a chunk is mapped to, if it is a SameAs chunk.
+    fn same_as_target_tx(tx: &Transaction, chunk_id: &str) -> NdnResult<Option<ObjId>> {
+        let target: Option<String> = tx
+            .query_row(
+                "SELECT local_info FROM chunk_items WHERE chunk_id = ?1 AND chunk_state = 'same_as'",
+                params![chunk_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        target
+            .map(|target| {
+                ObjId::new(&target)
+                    .map_err(|e| NdnError::InvalidData(format!("SameAs target of {chunk_id}: {e}")))
+            })
+            .transpose()
+    }
+
+    /// The mapping of a chunk was written, replaced or dropped: moves the
+    /// chunk's edge from the list it named to the one it names now.
+    fn same_as_changed_tx(
+        tx: &Transaction,
+        chunk_id: &ObjId,
+        mapped_before: Option<ObjId>,
+    ) -> NdnResult<()> {
+        let id = chunk_id.to_string();
+        let mapped = Self::same_as_target_tx(tx, &id)?;
+        if mapped != mapped_before && Self::get_children_expanded_tx(tx, &id)? {
+            // The new list is queued first: it has to be held before the old
+            // one is let go, as they can share chunks.
+            if let Some(list) = &mapped {
+                Self::enqueue_edge_tx(tx, EdgeOp::Add, list, &id)?;
+            } else {
+                Self::set_children_expanded_tx(tx, &id, false)?;
             }
-            ChunkStoreState::SameAs(chunk_list_id) => {
-                conn.execute(
-                    "INSERT OR REPLACE INTO chunk_items
-                    (chunk_id, chunk_size, chunk_state, local_info,
-                     create_time, update_time, state, owned_bytes, logical_size)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'present', 0, ?2)",
-                    params![
-                        chunk_item.chunk_id.to_string(),
-                        chunk_item.chunk_size as i64,
-                        chunk_item.chunk_state,
-                        chunk_list_id.to_string(),
-                        chunk_item.create_time as i64,
-                        chunk_item.update_time as i64,
-                    ],
-                )
-                .map_err(|e| {
-                    warn!("NamedLocalStoreDB: insert chunk failed! {}", e);
-                    db_error(e)
-                })?;
-            }
-            _ => {
-                let state_str = if chunk_item.chunk_state == ChunkStoreState::Completed {
-                    "present"
-                } else {
-                    "new"
-                };
-                let owned = if chunk_item.chunk_state == ChunkStoreState::Completed {
-                    chunk_item.chunk_size as i64
-                } else {
-                    0i64
-                };
-                conn.execute(
-                    "INSERT OR REPLACE INTO chunk_items
-                    (chunk_id, chunk_size, chunk_state,
-                     create_time, update_time, state, owned_bytes, logical_size)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?2)",
-                    params![
-                        chunk_item.chunk_id.to_string(),
-                        chunk_item.chunk_size as i64,
-                        chunk_item.chunk_state,
-                        chunk_item.create_time as i64,
-                        chunk_item.update_time as i64,
-                        state_str,
-                        owned,
-                    ],
-                )
-                .map_err(|e| {
-                    warn!("NamedLocalStoreDB: insert chunk failed! {}", e);
-                    db_error(e)
-                })?;
+            if let Some(list) = &mapped_before {
+                Self::enqueue_edge_tx(tx, EdgeOp::Remove, list, &id)?;
             }
         }
-
-        Ok(())
+        if Self::is_retained_tx(tx, &id)? {
+            Self::upsert_shadow_if_absent_tx(tx, &id)?;
+        }
+        Self::recompute_eviction_class_tx(tx, &id)?;
+        Self::reconcile_expand_state_tx(tx, chunk_id)
     }
 
     pub fn get_chunk_item(&self, chunk_id: &ChunkId) -> NdnResult<ChunkItem> {
@@ -636,22 +699,18 @@ impl NamedLocalStoreDB {
         Ok(chunk)
     }
 
+    /// Forgets a chunk. Pins, anchors and references to it stay: they hold
+    /// whatever is stored under this ID next.
     pub fn remove_chunk(&self, chunk_id: &ChunkId) -> NdnResult<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = self.write_transaction(&mut conn)?;
-        tx.execute(
-            "DELETE FROM chunk_items WHERE chunk_id = ?1",
-            params![chunk_id.to_string()],
-        )
-        .map_err(db_error)?;
-        // Also clean up any incoming_refs / outbox referencing this chunk
-        tx.execute(
-            "DELETE FROM incoming_refs WHERE referee = ?1",
-            params![chunk_id.to_string()],
-        )
-        .map_err(db_error)?;
-        tx.commit().map_err(db_error)?;
-        Ok(())
+        let id = chunk_id.to_string();
+        let mapped = Self::same_as_target_tx(&tx, &id)?;
+        tx.execute("DELETE FROM chunk_items WHERE chunk_id = ?1", params![id])
+            .map_err(db_error)?;
+        Self::same_as_changed_tx(&tx, &chunk_id.to_obj_id(), mapped)?;
+        Self::drop_loose_shadow_tx(&tx, &id)?;
+        tx.commit().map_err(db_error)
     }
 
     pub fn set_object(&self, obj_id: &ObjId, obj_type: &str, obj_str: &str) -> NdnResult<()> {
@@ -722,7 +781,6 @@ impl NamedLocalStoreDB {
                 return Ok(false); // no state change
             }
             Some("shadow") => {
-                // shadow → present: fill in content
                 tx.execute(
                     "UPDATE objects SET obj_type = ?1, obj_data = ?2, state = 'present',
                      last_access_time = ?3, logical_size = ?4, owned_bytes = ?5
@@ -737,12 +795,6 @@ impl NamedLocalStoreDB {
                     ],
                 )
                 .map_err(db_error)?;
-                // Promote cascade_state for anchors pointing at this obj
-                Self::promote_anchor_cascade_state_on_present_tx(tx, obj_id)?;
-                // Recompute + reconcile since state changed
-                Self::recompute_eviction_class_tx(tx, &obj_id.to_string())?;
-                Self::reconcile_expand_state_tx(tx, obj_id)?;
-                return Ok(true); // state changed
             }
             Some(_) | None => {
                 // New insert as present
@@ -762,10 +814,15 @@ impl NamedLocalStoreDB {
                     ],
                 )
                 .map_err(db_error)?;
-                // For new inserts, no anchors/pins exist yet, class stays 0
-                return Ok(true);
+                // Usually nothing holds an object without a row; a row lost
+                // to an older version leaves its pins and references behind.
+                Self::recount_fs_anchors_tx(tx, &obj_id.to_string())?;
             }
         }
+        Self::promote_anchor_cascade_state_on_present_tx(tx, obj_id)?;
+        Self::recompute_eviction_class_tx(tx, &obj_id.to_string())?;
+        Self::reconcile_expand_state_tx(tx, obj_id)?;
+        Ok(true)
     }
 
     pub fn get_object(&self, obj_id: &ObjId) -> NdnResult<(String, String)> {
@@ -798,15 +855,33 @@ impl NamedLocalStoreDB {
         Ok((result.0, result.1))
     }
 
+    /// Forgets an object's content. Pins, anchors and references to it stay:
+    /// they hold the object again once it is written back.
     pub fn remove_object(&self, obj_id: &ObjId) -> NdnResult<()> {
-        let conn = self.conn.lock().unwrap();
-        let _admission = self.admit_writer()?;
-        conn.execute(
-            "DELETE FROM objects WHERE obj_id = ?1",
-            params![obj_id.to_string()],
+        let mut conn = self.conn.lock().unwrap();
+        let tx = self.write_transaction(&mut conn)?;
+        let id = obj_id.to_string();
+        if Self::get_children_expanded_tx(&tx, &id)? {
+            Self::collapse_tx(&tx, obj_id)?;
+        }
+        tx.execute(
+            "UPDATE objects SET state = 'shadow', obj_type = '', obj_data = '',
+             logical_size = 0, owned_bytes = 0 WHERE obj_id = ?1",
+            params![id],
         )
         .map_err(db_error)?;
-        Ok(())
+        tx.execute(
+            "UPDATE pins SET cascade_state = 'Pending' WHERE obj_id = ?1 AND scope = 'recursive'",
+            params![id],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "UPDATE fs_anchors SET cascade_state = 'Pending' WHERE obj_id = ?1",
+            params![id],
+        )
+        .map_err(db_error)?;
+        Self::drop_loose_shadow_tx(&tx, &id)?;
+        tx.commit().map_err(db_error)
     }
 
     // ================================================================
@@ -814,20 +889,62 @@ impl NamedLocalStoreDB {
     // ================================================================
 
     /// Ensure a shadow row exists for the given obj_id. No-op if already present.
+    /// Chunks have their GC state here as well, beside their `chunk_items` row.
     fn upsert_shadow_if_absent_tx(tx: &Transaction, obj_id: &str) -> NdnResult<()> {
         let now = unix_timestamp() as i64;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO objects
+                 (obj_id, obj_type, obj_data, create_time, last_access_time, state,
+                  eviction_class, fs_anchor_count, logical_size, owned_bytes, children_expanded)
+                 VALUES (?1, '', '', ?2, ?2, 'shadow', 0, 0, 0, 0, 0)",
+                params![obj_id, now],
+            )
+            .map_err(db_error)?;
+        if inserted > 0 {
+            Self::recount_fs_anchors_tx(tx, obj_id)?;
+        }
+        Ok(())
+    }
+
+    fn recount_fs_anchors_tx(tx: &Transaction, obj_id: &str) -> NdnResult<()> {
         tx.execute(
-            "INSERT OR IGNORE INTO objects
-             (obj_id, obj_type, obj_data, create_time, last_access_time, state,
-              eviction_class, fs_anchor_count, logical_size, owned_bytes, children_expanded)
-             VALUES (?1, '', '', ?2, ?2, 'shadow', 0, 0, 0, 0, 0)",
-            params![obj_id, now],
+            "UPDATE objects SET fs_anchor_count =
+                 (SELECT COUNT(*) FROM fs_anchors a WHERE a.obj_id = ?1)
+             WHERE obj_id = ?1",
+            params![obj_id],
         )
         .map_err(db_error)?;
-        // Also check chunk_items if this looks like a chunk
-        // We unify: objects table holds all items for GC purposes.
-        // Chunks also get shadow rows in the objects table for GC tracking.
         Ok(())
+    }
+
+    /// Drops the placeholder row of an ID that nothing holds.
+    fn drop_loose_shadow_tx(tx: &Transaction, obj_id: &str) -> NdnResult<()> {
+        if !Self::is_retained_tx(tx, obj_id)? {
+            tx.execute(
+                "DELETE FROM objects WHERE obj_id = ?1 AND state = 'shadow'",
+                params![obj_id],
+            )
+            .map_err(db_error)?;
+        }
+        Ok(())
+    }
+
+    /// Whether anything keeps `obj_id`: a live pin, a file system anchor, or a
+    /// retained object that refers to it.
+    fn is_retained_tx(tx: &Transaction, obj_id: &str) -> NdnResult<bool> {
+        Ok(Self::has_active_pin_tx(tx, obj_id)?
+            || Self::has_incoming_tx(tx, obj_id)?
+            || Self::has_fs_anchor_tx(tx, obj_id)?)
+    }
+
+    fn has_fs_anchor_tx(tx: &Transaction, obj_id: &str) -> NdnResult<bool> {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fs_anchors WHERE obj_id = ?1)",
+            params![obj_id],
+            |row| row.get(0),
+        )
+        .map_err(db_error)
     }
 
     /// Check if obj_id has any active (non-expired) pin.
@@ -881,19 +998,6 @@ impl NamedLocalStoreDB {
         Ok(count > 0)
     }
 
-    fn get_fs_anchor_count_tx(tx: &Transaction, obj_id: &str) -> NdnResult<i64> {
-        let count: i64 = tx
-            .query_row(
-                "SELECT fs_anchor_count FROM objects WHERE obj_id = ?1",
-                params![obj_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_error)?
-            .unwrap_or(0);
-        Ok(count)
-    }
-
     fn get_item_state_tx(tx: &Transaction, obj_id: &str) -> NdnResult<Option<String>> {
         let state: Option<String> = tx
             .query_row(
@@ -919,15 +1023,20 @@ impl NamedLocalStoreDB {
         Ok(val != 0)
     }
 
+    fn set_children_expanded_tx(tx: &Transaction, obj_id: &str, expanded: bool) -> NdnResult<()> {
+        tx.execute(
+            "UPDATE objects SET children_expanded = ?2 WHERE obj_id = ?1",
+            params![obj_id, expanded],
+        )
+        .map_err(db_error)?;
+        Ok(())
+    }
+
     /// Recompute eviction_class from current state.
     fn recompute_eviction_class_tx(tx: &Transaction, obj_id: &str) -> NdnResult<()> {
-        let has_pin = Self::has_active_pin_tx(tx, obj_id)?;
-        let fs_count = Self::get_fs_anchor_count_tx(tx, obj_id)?;
-        let has_incoming = Self::has_incoming_tx(tx, obj_id)?;
-
-        let class = if has_pin || fs_count > 0 {
+        let class = if Self::has_active_pin_tx(tx, obj_id)? || Self::has_fs_anchor_tx(tx, obj_id)? {
             2
-        } else if has_incoming {
+        } else if Self::has_incoming_tx(tx, obj_id)? {
             1
         } else {
             0
@@ -941,118 +1050,87 @@ impl NamedLocalStoreDB {
         Ok(())
     }
 
-    /// Parse children references from an object's stored content.
-    fn parse_obj_refs_tx(tx: &Transaction, obj_id: &ObjId) -> NdnResult<Vec<ObjId>> {
-        // Read obj_type and obj_data from objects table
-        let result: Option<(String, String)> = tx
-            .query_row(
-                "SELECT obj_type, obj_data FROM objects WHERE obj_id = ?1 AND state = 'present'",
-                params![obj_id.to_string()],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()
-            .map_err(db_error)?;
-
-        if let Some((obj_type, obj_data)) = result {
-            if !obj_type.is_empty() && !obj_data.is_empty() {
-                // Use KnownStandardObject to extract children
-                match KnownStandardObject::from_obj_data(obj_id, &obj_data) {
-                    Ok(known) => {
-                        let children = known.get_child_objs().unwrap_or_default();
-                        return Ok(children.into_iter().map(|(id, _)| id).collect());
-                    }
-                    Err(_) => {
-                        // Not a known container type; fall through
-                    }
-                }
-            }
-        }
-
-        // For chunks: if it's a SameAs chunk, return the chunk_list_id as the single child ref.
+    /// The objects `obj_id` keeps alive while it is retained: its strong
+    /// references, or the chunk list of a SameAs chunk.
+    pub(crate) fn children_tx(tx: &Transaction, obj_id: &ObjId) -> NdnResult<Vec<ObjId>> {
+        let id = obj_id.to_string();
         if obj_id.is_chunk() {
-            let same_as_target: Option<String> = tx
-                .query_row(
-                    "SELECT local_info FROM chunk_items
-                     WHERE chunk_id = ?1 AND chunk_state = 'same_as' AND state = 'present'",
-                    params![obj_id.to_string()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(db_error)?;
-            if let Some(target_str) = same_as_target {
-                if let Ok(target_id) = ObjId::new(&target_str) {
-                    return Ok(vec![target_id]);
-                }
-            }
+            return Ok(Self::same_as_target_tx(tx, &id)?.into_iter().collect());
         }
+        let Some(obj_data) = Self::object_data_tx(tx, &id)? else {
+            return Ok(Vec::new());
+        };
+        // Objects of other types have no strong references.
+        Ok(KnownStandardObject::from_obj_data(obj_id, &obj_data)
+            .and_then(|known| known.retained_objs())
+            .unwrap_or_default())
+    }
 
-        Ok(Vec::new())
+    pub(crate) fn object_data_tx(tx: &Transaction, obj_id: &str) -> NdnResult<Option<String>> {
+        tx.query_row(
+            "SELECT obj_data FROM objects WHERE obj_id = ?1 AND state = 'present'",
+            params![obj_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)
+    }
+
+    fn enqueue_edge_tx(
+        tx: &Transaction,
+        op: EdgeOp,
+        referee: &ObjId,
+        referrer: &str,
+    ) -> NdnResult<()> {
+        tx.execute(
+            "INSERT INTO edge_outbox (op, referee, referrer, target_epoch, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                op.as_str(),
+                referee.to_string(),
+                referrer,
+                EDGE_EPOCH,
+                unix_timestamp() as i64
+            ],
+        )
+        .map_err(db_error)?;
+        Ok(())
     }
 
     /// The central reconcile: compare should_expand vs children_expanded,
     /// enqueue outbox add/remove as needed.
     fn reconcile_expand_state_tx(tx: &Transaction, obj_id: &ObjId) -> NdnResult<()> {
-        let obj_id_str = obj_id.to_string();
-
-        let state = Self::get_item_state_tx(tx, &obj_id_str)?;
-        let is_present = state.as_deref() == Some("present");
-
-        let want = if !is_present {
-            false
+        let id = obj_id.to_string();
+        // A chunk's own row stays 'shadow': its content is in `chunk_items`.
+        let is_present = if obj_id.is_chunk() {
+            Self::same_as_target_tx(tx, &id)?.is_some()
         } else {
-            let has_skeleton = Self::has_skeleton_pin_tx(tx, &obj_id_str)?;
-            if has_skeleton {
-                false
-            } else {
-                let has_recursive = Self::has_recursive_pin_tx(tx, &obj_id_str)?;
-                let fs_count = Self::get_fs_anchor_count_tx(tx, &obj_id_str)?;
-                let has_incoming = Self::has_incoming_tx(tx, &obj_id_str)?;
-                has_recursive || fs_count > 0 || has_incoming
-            }
+            Self::get_item_state_tx(tx, &id)?.as_deref() == Some("present")
         };
-
-        let have = Self::get_children_expanded_tx(tx, &obj_id_str)?;
-
+        let want = is_present
+            && !Self::has_skeleton_pin_tx(tx, &id)?
+            && (Self::has_recursive_pin_tx(tx, &id)?
+                || Self::has_fs_anchor_tx(tx, &id)?
+                || Self::has_incoming_tx(tx, &id)?);
+        let have = Self::get_children_expanded_tx(tx, &id)?;
         if want && !have {
-            tx.execute(
-                "UPDATE objects SET children_expanded = 1 WHERE obj_id = ?1",
-                params![obj_id_str],
-            )
-            .map_err(db_error)?;
-
-            let children = Self::parse_obj_refs_tx(tx, obj_id)?;
-            let now = unix_timestamp() as i64;
-            let epoch = 1i64; // P0: single epoch
-            for child in &children {
-                tx.execute(
-                    "INSERT INTO edge_outbox (op, referee, referrer, target_epoch, created_at)
-                     VALUES ('add', ?1, ?2, ?3, ?4)",
-                    params![child.to_string(), obj_id_str, epoch, now],
-                )
-                .map_err(db_error)?;
+            Self::set_children_expanded_tx(tx, &id, true)?;
+            for child in Self::children_tx(tx, obj_id)? {
+                Self::enqueue_edge_tx(tx, EdgeOp::Add, &child, &id)?;
             }
+        } else if !want && have {
+            Self::collapse_tx(tx, obj_id)?;
         }
+        Ok(())
+    }
 
-        if !want && have {
-            tx.execute(
-                "UPDATE objects SET children_expanded = 0 WHERE obj_id = ?1",
-                params![obj_id_str],
-            )
-            .map_err(db_error)?;
-
-            let children = Self::parse_obj_refs_tx(tx, obj_id)?;
-            let now = unix_timestamp() as i64;
-            let epoch = 1i64;
-            for child in &children {
-                tx.execute(
-                    "INSERT INTO edge_outbox (op, referee, referrer, target_epoch, created_at)
-                     VALUES ('remove', ?1, ?2, ?3, ?4)",
-                    params![child.to_string(), obj_id_str, epoch, now],
-                )
-                .map_err(db_error)?;
-            }
+    /// Lets go of the children of an expanded object.
+    fn collapse_tx(tx: &Transaction, obj_id: &ObjId) -> NdnResult<()> {
+        let id = obj_id.to_string();
+        Self::set_children_expanded_tx(tx, &id, false)?;
+        for child in Self::children_tx(tx, obj_id)? {
+            Self::enqueue_edge_tx(tx, EdgeOp::Remove, &child, &id)?;
         }
-
         Ok(())
     }
 
@@ -1242,68 +1320,148 @@ impl NamedLocalStoreDB {
     // ================================================================
 
     pub fn fs_acquire(&self, obj_id: &ObjId, inode_id: u64, field_tag: u32) -> NdnResult<()> {
+        self.fs_acquire_many(&[FsAnchor { obj_id: obj_id.clone(), inode_id, field_tag }])
+    }
+
+    pub fn fs_release(&self, obj_id: &ObjId, inode_id: u64, field_tag: u32) -> NdnResult<()> {
+        self.fs_release_many(&[FsAnchor { obj_id: obj_id.clone(), inode_id, field_tag }])
+    }
+
+    /// Registers `anchors`; those already there are left alone.
+    pub fn fs_acquire_many(&self, anchors: &[FsAnchor]) -> NdnResult<()> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = self.write_transaction(&mut conn)?;
+        for batch in anchors.chunks(ANCHORS_PER_TRANSACTION) {
+            let missing = Self::fs_anchors_found(&conn, batch, false)?;
+            if missing.is_empty() {
+                continue;
+            }
+            let tx = self.write_transaction(&mut conn)?;
+            for anchor in missing {
+                Self::fs_acquire_tx(&tx, anchor)?;
+            }
+            tx.commit().map_err(db_error)?;
+        }
+        Ok(())
+    }
 
-        let obj_id_str = obj_id.to_string();
-        Self::upsert_shadow_if_absent_tx(&tx, &obj_id_str)?;
+    /// Removes those of `anchors` that are registered here.
+    pub fn fs_release_many(&self, anchors: &[FsAnchor]) -> NdnResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        for batch in anchors.chunks(ANCHORS_PER_TRANSACTION) {
+            let registered = Self::fs_anchors_found(&conn, batch, true)?;
+            if registered.is_empty() {
+                continue;
+            }
+            let tx = self.write_transaction(&mut conn)?;
+            for anchor in registered {
+                Self::fs_release_tx(&tx, anchor)?;
+            }
+            tx.commit().map_err(db_error)?;
+        }
+        Ok(())
+    }
 
-        let now = unix_timestamp() as i64;
-        let is_present = Self::get_item_state_tx(&tx, &obj_id_str)?.as_deref() == Some("present");
-        let cascade_state = if is_present {
-            "Materializing"
-        } else {
-            "Pending"
-        };
+    /// Those of `anchors` that are registered, or with `found` false those that are not.
+    fn fs_anchors_found<'a>(
+        conn: &Connection,
+        anchors: &'a [FsAnchor],
+        found: bool,
+    ) -> NdnResult<Vec<&'a FsAnchor>> {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT 1 FROM fs_anchors WHERE obj_id = ?1 AND inode_id = ?2 AND field_tag = ?3",
+            )
+            .map_err(db_error)?;
+        let mut out = Vec::new();
+        for anchor in anchors {
+            let key = params![anchor.obj_id.to_string(), anchor.inode_id as i64, anchor.field_tag];
+            if stmt.exists(key).map_err(db_error)? == found {
+                out.push(anchor);
+            }
+        }
+        Ok(out)
+    }
 
+    fn fs_acquire_tx(tx: &Transaction, anchor: &FsAnchor) -> NdnResult<()> {
+        let obj_id = anchor.obj_id.to_string();
+        Self::upsert_shadow_if_absent_tx(tx, &obj_id)?;
+        let is_present = Self::get_item_state_tx(tx, &obj_id)?.as_deref() == Some("present");
+        let cascade_state = if is_present { "Materializing" } else { "Pending" };
         let inserted = tx
             .execute(
                 "INSERT OR IGNORE INTO fs_anchors (obj_id, inode_id, field_tag, cascade_state, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![obj_id_str, inode_id as i64, field_tag as i64, cascade_state, now],
+                params![
+                    obj_id,
+                    anchor.inode_id as i64,
+                    anchor.field_tag,
+                    cascade_state,
+                    unix_timestamp() as i64
+                ],
             )
             .map_err(db_error)?;
-
         if inserted > 0 {
             tx.execute(
                 "UPDATE objects SET fs_anchor_count = fs_anchor_count + 1 WHERE obj_id = ?1",
-                params![obj_id_str],
+                params![obj_id],
             )
             .map_err(db_error)?;
         }
-
-        Self::recompute_eviction_class_tx(&tx, &obj_id_str)?;
-        Self::reconcile_expand_state_tx(&tx, obj_id)?;
-
-        tx.commit().map_err(db_error)?;
-        Ok(())
+        Self::recompute_eviction_class_tx(tx, &obj_id)?;
+        Self::reconcile_expand_state_tx(tx, &anchor.obj_id)
     }
 
-    pub fn fs_release(&self, obj_id: &ObjId, inode_id: u64, field_tag: u32) -> NdnResult<()> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = self.write_transaction(&mut conn)?;
-
-        let obj_id_str = obj_id.to_string();
+    fn fs_release_tx(tx: &Transaction, anchor: &FsAnchor) -> NdnResult<()> {
+        let obj_id = anchor.obj_id.to_string();
         let deleted = tx
             .execute(
                 "DELETE FROM fs_anchors WHERE obj_id = ?1 AND inode_id = ?2 AND field_tag = ?3",
-                params![obj_id_str, inode_id as i64, field_tag as i64],
+                params![obj_id, anchor.inode_id as i64, anchor.field_tag],
             )
             .map_err(db_error)?;
-
         if deleted > 0 {
             tx.execute(
                 "UPDATE objects SET fs_anchor_count = MAX(0, fs_anchor_count - 1) WHERE obj_id = ?1",
-                params![obj_id_str],
+                params![obj_id],
             )
             .map_err(db_error)?;
         }
+        Self::recompute_eviction_class_tx(tx, &obj_id)?;
+        Self::reconcile_expand_state_tx(tx, &anchor.obj_id)
+    }
 
-        Self::recompute_eviction_class_tx(&tx, &obj_id_str)?;
-        Self::reconcile_expand_state_tx(&tx, obj_id)?;
-
-        tx.commit().map_err(db_error)?;
-        Ok(())
+    /// Up to `limit` anchors with a tag in `tags`, ordered by object, inode and tag.
+    pub fn list_fs_anchors(
+        &self,
+        tags: &RangeInclusive<u32>,
+        after: Option<&FsAnchor>,
+        limit: usize,
+    ) -> NdnResult<Vec<FsAnchor>> {
+        let conn = self.conn.lock().unwrap();
+        let (obj_id, inode_id, field_tag) = match after {
+            Some(a) => (a.obj_id.to_string(), a.inode_id as i64, a.field_tag),
+            None => (String::new(), 0, 0),
+        };
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT obj_id, inode_id, field_tag FROM fs_anchors
+                 WHERE (obj_id, inode_id, field_tag) > (?1, ?2, ?3) AND field_tag BETWEEN ?4 AND ?5
+                 ORDER BY obj_id, inode_id, field_tag LIMIT ?6",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map(
+                params![obj_id, inode_id, field_tag, tags.start(), tags.end(), limit as i64],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, u32>(2)?)),
+            )
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)?;
+        rows.into_iter()
+            .map(|(obj_id, inode_id, field_tag)| {
+                Ok(FsAnchor { obj_id: ObjId::new(&obj_id)?, inode_id: inode_id as u64, field_tag })
+            })
+            .collect()
     }
 
     /// Release all fs_anchors for a given inode. Returns number of affected objects.
@@ -1359,36 +1517,54 @@ impl NamedLocalStoreDB {
     // apply_edge
     // ================================================================
 
+    /// Applies one edge message as given. It cannot tell a late message from a
+    /// current one; the GC host instead writes what the parent holds now, see
+    /// `Buckets::deliver`.
     pub fn apply_edge(&self, msg: &EdgeMsg) -> NdnResult<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = self.write_transaction(&mut conn)?;
+        Self::set_incoming_tx(&tx, &msg.referee, &msg.referrer, msg.op == EdgeOp::Add)?;
+        tx.commit().map_err(db_error)
+    }
 
-        let referee_str = msg.referee.to_string();
-        Self::upsert_shadow_if_absent_tx(&tx, &referee_str)?;
+    /// Whether `referrer`, as stored in this bucket, currently holds `referee`.
+    pub(crate) fn holds_child_tx(
+        tx: &Transaction,
+        referrer: &ObjId,
+        referee: &ObjId,
+    ) -> NdnResult<bool> {
+        let id = referrer.to_string();
+        Ok(Self::get_children_expanded_tx(tx, &id)?
+            // An object's children never change; a chunk can be mapped anew.
+            && (!referrer.is_chunk() || Self::same_as_target_tx(tx, &id)?.as_ref() == Some(referee)))
+    }
 
-        match msg.op {
-            EdgeOp::Add => {
-                let now = unix_timestamp() as i64;
-                tx.execute(
-                    "INSERT OR IGNORE INTO incoming_refs (referee, referrer, declared_epoch, created_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![referee_str, msg.referrer.to_string(), msg.target_epoch as i64, now],
-                )
-                .map_err(db_error)?;
-            }
-            EdgeOp::Remove => {
-                tx.execute(
-                    "DELETE FROM incoming_refs WHERE referee = ?1 AND referrer = ?2",
-                    params![referee_str, msg.referrer.to_string()],
-                )
-                .map_err(db_error)?;
-            }
+    /// Records in the child's bucket whether `referrer` holds `referee`.
+    pub(crate) fn set_incoming_tx(
+        tx: &Transaction,
+        referee: &ObjId,
+        referrer: &ObjId,
+        held: bool,
+    ) -> NdnResult<()> {
+        let id = referee.to_string();
+        Self::upsert_shadow_if_absent_tx(tx, &id)?;
+        let changed = if held {
+            tx.execute(
+                "INSERT OR IGNORE INTO incoming_refs (referee, referrer, declared_epoch, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, referrer.to_string(), EDGE_EPOCH, unix_timestamp() as i64],
+            )
+        } else {
+            tx.execute(
+                "DELETE FROM incoming_refs WHERE referee = ?1 AND referrer = ?2",
+                params![id, referrer.to_string()],
+            )
         }
-
-        Self::recompute_eviction_class_tx(&tx, &referee_str)?;
-        Self::reconcile_expand_state_tx(&tx, &msg.referee)?;
-
-        tx.commit().map_err(db_error)?;
+        .map_err(db_error)?;
+        if changed > 0 {
+            Self::recompute_eviction_class_tx(tx, &id)?;
+            Self::reconcile_expand_state_tx(tx, referee)?;
+        }
         Ok(())
     }
 
@@ -1399,57 +1575,69 @@ impl NamedLocalStoreDB {
     /// Fetch ready outbox entries (next_try_at <= now), up to limit.
     pub fn fetch_outbox_ready(&self, limit: usize) -> NdnResult<Vec<OutboxEntry>> {
         let conn = self.conn.lock().unwrap();
-        let now = unix_timestamp() as i64;
+        Self::ready_edges(&conn, None, limit)
+    }
+
+    pub(crate) fn ready_edges(
+        conn: &Connection,
+        op: Option<EdgeOp>,
+        limit: usize,
+    ) -> NdnResult<Vec<OutboxEntry>> {
         let mut stmt = conn
             .prepare(
                 "SELECT seq, op, referee, referrer, target_epoch, created_at, attempts, next_try_at
-                 FROM edge_outbox WHERE next_try_at <= ?1
-                 ORDER BY seq ASC LIMIT ?2",
+                 FROM edge_outbox WHERE next_try_at <= ?1 AND (?2 IS NULL OR op = ?2)
+                 ORDER BY seq ASC LIMIT ?3",
             )
             .map_err(db_error)?;
-
-        let entries = stmt
-            .query_map(params![now, limit as i64], |row| {
-                let op_str: String = row.get(1)?;
-                let referee_str: String = row.get(2)?;
-                let referrer_str: String = row.get(3)?;
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    op_str,
-                    referee_str,
-                    referrer_str,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, i64>(7)?,
-                ))
-            })
-            .map_err(db_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db_error)?
-            .into_iter()
-            .filter_map(
-                |(seq, op_str, referee_str, referrer_str, epoch, created, attempts, next_try)| {
-                    let op = EdgeOp::from_str(&op_str)?;
-                    let referee = ObjId::new(&referee_str).ok()?;
-                    let referrer = ObjId::new(&referrer_str).ok()?;
-                    Some(OutboxEntry {
-                        seq,
-                        msg: EdgeMsg {
-                            op,
-                            referee,
-                            referrer,
-                            target_epoch: epoch as u64,
-                        },
-                        attempts: attempts as u32,
-                        next_try_at: next_try as u64,
-                        created_at: created as u64,
-                    })
+        let rows = stmt
+            .query_map(
+                params![unix_timestamp() as i64, op.map(|op| op.as_str()), limit as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
                 },
             )
-            .collect();
-
+            .map_err(db_error)?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (seq, op, referee, referrer, epoch, created_at, attempts, next_try_at) =
+                row.map_err(db_error)?;
+            // Skipping it would lose a reference without a trace.
+            let unreadable = |what: &str| NdnError::InvalidData(format!("edge_outbox {seq}: {what}"));
+            entries.push(OutboxEntry {
+                seq,
+                msg: EdgeMsg {
+                    op: EdgeOp::from_str(&op).ok_or_else(|| unreadable(&op))?,
+                    referee: ObjId::new(&referee).map_err(|_| unreadable(&referee))?,
+                    referrer: ObjId::new(&referrer).map_err(|_| unreadable(&referrer))?,
+                    target_epoch: epoch as u64,
+                },
+                attempts: attempts as u32,
+                next_try_at: next_try_at as u64,
+                created_at: created_at as u64,
+            });
+        }
         Ok(entries)
+    }
+
+    /// Whether a reference made in this bucket has not reached its child yet,
+    /// including one that waits to be retried.
+    pub(crate) fn has_undelivered_add(conn: &Connection) -> NdnResult<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM edge_outbox WHERE op = 'add')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(db_error)
     }
 
     /// Mark outbox entry as completed (delete it).
@@ -1461,10 +1649,31 @@ impl NamedLocalStoreDB {
         Ok(())
     }
 
+    /// Delete the delivered entries and back off the others, in one commit.
+    pub(crate) fn settle_outbox(&self, delivered: &[i64], failed: &[i64]) -> NdnResult<()> {
+        if delivered.is_empty() && failed.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = self.write_transaction(&mut conn)?;
+        for seq in delivered {
+            tx.execute("DELETE FROM edge_outbox WHERE seq = ?1", params![seq])
+                .map_err(db_error)?;
+        }
+        for seq in failed {
+            Self::back_off_edge(&tx, *seq)?;
+        }
+        tx.commit().map_err(db_error)
+    }
+
     /// Bump retry for outbox entry with exponential backoff.
     pub fn retry_outbox_entry(&self, seq: i64) -> NdnResult<()> {
         let conn = self.conn.lock().unwrap();
         let _admission = self.admit_writer()?;
+        Self::back_off_edge(&conn, seq)
+    }
+
+    fn back_off_edge(conn: &Connection, seq: i64) -> NdnResult<()> {
         let now = unix_timestamp() as i64;
         // Simple backoff: 2^attempts seconds, capped at 300s
         conn.execute(
@@ -1490,54 +1699,51 @@ impl NamedLocalStoreDB {
     // GC: LRU candidates & eviction
     // ================================================================
 
-    /// List class-0, present, owned_bytes > 0 objects ordered by LRU.
-    pub fn list_gc_candidates(&self, limit: usize) -> NdnResult<Vec<(String, u64)>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT obj_id, owned_bytes FROM objects
-                 WHERE eviction_class = 0 AND state = 'present' AND owned_bytes > 0
-                 ORDER BY last_access_time ASC
-                 LIMIT ?1",
-            )
-            .map_err(db_error)?;
+    // These calls judge one bucket by what it already knows. Whether every
+    // reference has reached it is for `NamedDataMgr` to check first.
 
-        let results = stmt
-            .query_map(params![limit as i64], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
-            })
-            .map_err(db_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db_error)?;
-
-        Ok(results)
+    /// Unprotected objects, least recently used first. One written or read
+    /// within `grace_secs` is never a candidate: its writer may not have
+    /// bound it yet.
+    pub fn list_gc_candidates(&self, limit: usize, grace_secs: u64) -> NdnResult<Vec<(String, u64)>> {
+        self.list_candidates(
+            "SELECT obj_id, owned_bytes FROM objects
+             WHERE eviction_class = 0 AND state = 'present' AND owned_bytes > 0
+               AND last_access_time <= ?2 AND create_time <= ?2
+             ORDER BY last_access_time ASC
+             LIMIT ?1",
+            limit,
+            grace_secs,
+        )
     }
 
-    /// Unprotected completed chunks with owned bytes, least recently used
-    /// first; a chunk written or read within `grace_secs` is never a candidate
-    /// (uploads bind their roots after the chunks land).
+    /// The same for chunks. A SameAs chunk owns no bytes, yet its mapping goes
+    /// too, as the list it names does.
     pub fn list_chunk_gc_candidates(
         &self,
         limit: usize,
         grace_secs: u64,
     ) -> NdnResult<Vec<(String, u64)>> {
-        let now = unix_timestamp() as i64;
+        self.list_candidates(
+            "SELECT c.chunk_id, c.owned_bytes FROM chunk_items c
+             WHERE c.state = 'present' AND (c.owned_bytes > 0 OR c.chunk_state = 'same_as')
+               AND MAX(c.create_time, c.update_time, c.last_access_time) <= ?2
+               AND NOT EXISTS (SELECT 1 FROM pins p WHERE p.obj_id = c.chunk_id
+                               AND (p.expires_at IS NULL OR p.expires_at > CAST(strftime('%s','now') AS INTEGER)))
+               AND NOT EXISTS (SELECT 1 FROM incoming_refs r WHERE r.referee = c.chunk_id)
+               AND NOT EXISTS (SELECT 1 FROM fs_anchors a WHERE a.obj_id = c.chunk_id)
+             ORDER BY MAX(c.create_time, c.last_access_time) ASC
+             LIMIT ?1",
+            limit,
+            grace_secs,
+        )
+    }
+
+    fn list_candidates(&self, sql: &str, limit: usize, grace_secs: u64) -> NdnResult<Vec<(String, u64)>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT c.chunk_id, c.owned_bytes FROM chunk_items c
-                 WHERE c.state = 'present' AND c.owned_bytes > 0
-                   AND MAX(c.create_time, c.update_time, c.last_access_time) < ?2
-                   AND NOT EXISTS (SELECT 1 FROM pins p WHERE p.obj_id = c.chunk_id
-                                   AND (p.expires_at IS NULL OR p.expires_at > ?3))
-                   AND NOT EXISTS (SELECT 1 FROM incoming_refs r WHERE r.referee = c.chunk_id)
-                   AND COALESCE((SELECT o.fs_anchor_count FROM objects o WHERE o.obj_id = c.chunk_id), 0) = 0
-                 ORDER BY MAX(c.create_time, c.last_access_time) ASC
-                 LIMIT ?1",
-            )
-            .map_err(db_error)?;
+        let mut stmt = conn.prepare(sql).map_err(db_error)?;
         let results = stmt
-            .query_map(params![limit as i64, now - grace_secs as i64, now], |row| {
+            .query_map(params![limit as i64, grace_deadline(grace_secs)], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
             })
             .map_err(db_error)?
@@ -1548,80 +1754,196 @@ impl NamedLocalStoreDB {
 
     /// Drops an unprotected chunk's row; the caller removes its bytes from the
     /// backend. Returns the owned bytes freed, or 0 if it became protected.
-    pub fn try_evict_chunk(&self, chunk_id: &str) -> NdnResult<u64> {
+    pub fn try_evict_chunk(&self, chunk_id: &str, grace_secs: u64) -> NdnResult<u64> {
         let mut conn = self.conn.lock().unwrap();
         let tx = self.write_transaction(&mut conn)?;
-        let has_pin = Self::has_active_pin_tx(&tx, chunk_id)?;
-        let has_incoming = Self::has_incoming_tx(&tx, chunk_id)?;
-        let fs_count = Self::get_fs_anchor_count_tx(&tx, chunk_id)?;
-        if has_pin || has_incoming || fs_count > 0 {
-            return Ok(0);
-        }
-        let owned: i64 = tx
-            .query_row(
-                "SELECT owned_bytes FROM chunk_items WHERE chunk_id = ?1 AND state = 'present'",
-                params![chunk_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_error)?
-            .unwrap_or(0);
-        if owned <= 0 {
-            return Ok(0);
-        }
-        tx.execute(
-            "DELETE FROM chunk_items WHERE chunk_id = ?1",
-            params![chunk_id],
-        )
-        .map_err(db_error)?;
-        tx.execute(
-            "DELETE FROM objects WHERE obj_id = ?1 AND state = 'shadow'",
-            params![chunk_id],
-        )
-        .map_err(db_error)?;
+        let freed = Self::evict_chunk_tx(&tx, chunk_id, grace_secs)?;
         tx.commit().map_err(db_error)?;
-        Ok(owned as u64)
+        Ok(freed.unwrap_or(0))
     }
 
     /// Try to evict a single object. Returns owned_bytes freed, or 0 if protected.
-    pub fn try_evict_object(&self, obj_id_str: &str) -> NdnResult<u64> {
+    pub fn try_evict_object(&self, obj_id_str: &str, grace_secs: u64) -> NdnResult<u64> {
         let mut conn = self.conn.lock().unwrap();
         let tx = self.write_transaction(&mut conn)?;
+        let freed = Self::evict_object_tx(&tx, obj_id_str, grace_secs)?;
+        tx.commit().map_err(db_error)?;
+        Ok(freed.unwrap_or(0))
+    }
 
-        // Double-check: still class 0 with no protection?
-        let has_pin = Self::has_active_pin_tx(&tx, obj_id_str)?;
-        let has_incoming = Self::has_incoming_tx(&tx, obj_id_str)?;
-        let fs_count = Self::get_fs_anchor_count_tx(&tx, obj_id_str)?;
-
-        if has_pin || has_incoming || fs_count > 0 {
-            // Drift correction: recompute class
-            Self::recompute_eviction_class_tx(&tx, obj_id_str)?;
-            tx.commit().map_err(db_error)?;
-            return Ok(0);
-        }
-
-        let owned: i64 = tx
+    /// Returns the owned bytes freed; None if the chunk has to stay.
+    pub(crate) fn evict_chunk_tx(
+        tx: &Transaction,
+        chunk_id: &str,
+        grace_secs: u64,
+    ) -> NdnResult<Option<u64>> {
+        let owned: Option<i64> = tx
             .query_row(
-                "SELECT owned_bytes FROM objects WHERE obj_id = ?1",
-                params![obj_id_str],
+                "SELECT owned_bytes FROM chunk_items
+                 WHERE chunk_id = ?1 AND state = 'present'
+                   AND (owned_bytes > 0 OR chunk_state = 'same_as')
+                   AND MAX(create_time, update_time, last_access_time) <= ?2",
+                params![chunk_id, grace_deadline(grace_secs)],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(db_error)?
-            .unwrap_or(0);
-
-        tx.execute("DELETE FROM objects WHERE obj_id = ?1", params![obj_id_str])
             .map_err(db_error)?;
+        let Some(owned) = owned else { return Ok(None) };
+        if !Self::ready_to_evict_tx(tx, chunk_id)? {
+            return Ok(None);
+        }
+        tx.execute("DELETE FROM chunk_items WHERE chunk_id = ?1", params![chunk_id])
+            .map_err(db_error)?;
+        Self::drop_loose_shadow_tx(tx, chunk_id)?;
+        Ok(Some(owned as u64))
+    }
 
-        // Also remove from chunk_items if it's a chunk
-        tx.execute(
-            "DELETE FROM chunk_items WHERE chunk_id = ?1",
-            params![obj_id_str],
-        )
-        .map_err(db_error)?;
+    /// Returns the owned bytes freed; None if the object has to stay.
+    pub(crate) fn evict_object_tx(
+        tx: &Transaction,
+        obj_id: &str,
+        grace_secs: u64,
+    ) -> NdnResult<Option<u64>> {
+        let owned: Option<i64> = tx
+            .query_row(
+                "SELECT owned_bytes FROM objects
+                 WHERE obj_id = ?1 AND state = 'present'
+                   AND last_access_time <= ?2 AND create_time <= ?2",
+                params![obj_id, grace_deadline(grace_secs)],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some(owned) = owned else { return Ok(None) };
+        if !Self::ready_to_evict_tx(tx, obj_id)? {
+            return Ok(None);
+        }
+        tx.execute("DELETE FROM objects WHERE obj_id = ?1", params![obj_id])
+            .map_err(db_error)?;
+        Ok(Some(owned as u64))
+    }
 
-        tx.commit().map_err(db_error)?;
-        Ok(owned as u64)
+    /// Whether nothing keeps the item, in which case it also lets go of its
+    /// children: a pin that has run out may not have been expired yet.
+    fn ready_to_evict_tx(tx: &Transaction, obj_id: &str) -> NdnResult<bool> {
+        if Self::is_retained_tx(tx, obj_id)? {
+            Self::recompute_eviction_class_tx(tx, obj_id)?;
+            return Ok(false);
+        }
+        if let Ok(id) = ObjId::new(obj_id) {
+            Self::reconcile_expand_state_tx(tx, &id)?;
+        }
+        Ok(true)
+    }
+
+    /// Restarts the grace period of items that were found stored, for a caller
+    /// that is about to bind them instead of writing them again. Items used
+    /// within the last `fresh_secs` are left alone, to keep checks read-only.
+    pub(crate) fn refresh_access(&self, ids: &[String], fresh_secs: u64) -> NdnResult<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let mut stale = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT EXISTS(SELECT 1 FROM objects WHERE obj_id = ?1 AND state = 'present'
+                                     AND last_access_time < ?2)
+                         OR EXISTS(SELECT 1 FROM chunk_items WHERE chunk_id = ?1
+                                     AND MAX(create_time, update_time, last_access_time) < ?2)",
+                )
+                .map_err(db_error)?;
+            let deadline = grace_deadline(fresh_secs);
+            for id in ids {
+                if stmt.query_row(params![id, deadline], |row| row.get(0)).map_err(db_error)? {
+                    stale.push(id);
+                }
+            }
+        }
+        let now = unix_timestamp() as i64;
+        for batch in stale.chunks(500) {
+            let tx = self.write_transaction(&mut conn)?;
+            for id in batch {
+                Self::touch_tx(&tx, id, now)?;
+            }
+            tx.commit().map_err(db_error)?;
+        }
+        Ok(())
+    }
+
+    fn touch_tx(tx: &Transaction, id: &str, now: i64) -> NdnResult<()> {
+        for sql in [
+            "UPDATE objects SET last_access_time = MAX(last_access_time, ?1) WHERE obj_id = ?2",
+            "UPDATE chunk_items SET last_access_time = MAX(last_access_time, ?1) WHERE chunk_id = ?2",
+        ] {
+            tx.execute(sql, params![now, id]).map_err(db_error)?;
+        }
+        Ok(())
+    }
+
+    // ================================================================
+    // Repair of references recorded by older versions
+    // ================================================================
+
+    /// IDs after `cursor` that something retains or that hold children.
+    pub(crate) fn retention_page_tx(
+        tx: &Transaction,
+        cursor: &str,
+        limit: usize,
+    ) -> NdnResult<Vec<String>> {
+        let mut ids = std::collections::BTreeSet::new();
+        for sql in [
+            "SELECT DISTINCT obj_id FROM pins WHERE obj_id > ?1 ORDER BY obj_id LIMIT ?2",
+            "SELECT DISTINCT obj_id FROM fs_anchors WHERE obj_id > ?1 ORDER BY obj_id LIMIT ?2",
+            "SELECT DISTINCT referee FROM incoming_refs WHERE referee > ?1 ORDER BY referee LIMIT ?2",
+            "SELECT obj_id FROM objects WHERE obj_id > ?1
+               AND (children_expanded != 0 OR eviction_class != 0 OR fs_anchor_count != 0)
+             ORDER BY obj_id LIMIT ?2",
+        ] {
+            let mut stmt = tx.prepare(sql).map_err(db_error)?;
+            let rows = stmt
+                .query_map(params![cursor, limit as i64], |row| row.get::<_, String>(0))
+                .map_err(db_error)?;
+            for id in rows {
+                ids.insert(id.map_err(db_error)?);
+            }
+        }
+        Ok(ids.into_iter().take(limit).collect())
+    }
+
+    /// Recomputes one item's GC columns from its pins, anchors and incoming
+    /// references. Returns the children it holds.
+    pub(crate) fn repair_item_tx(tx: &Transaction, obj_id: &ObjId) -> NdnResult<Vec<ObjId>> {
+        let id = obj_id.to_string();
+        if Self::is_retained_tx(tx, &id)? {
+            Self::upsert_shadow_if_absent_tx(tx, &id)?;
+        }
+        Self::recount_fs_anchors_tx(tx, &id)?;
+        Self::recompute_eviction_class_tx(tx, &id)?;
+        Self::reconcile_expand_state_tx(tx, obj_id)?;
+        if Self::get_children_expanded_tx(tx, &id)? {
+            Self::children_tx(tx, obj_id)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Recorded references after `cursor`, as `(referee, referrer)`.
+    pub(crate) fn incoming_page_tx(
+        tx: &Transaction,
+        cursor: &(String, String),
+        limit: usize,
+    ) -> NdnResult<Vec<(String, String)>> {
+        let mut stmt = tx
+            .prepare(
+                "SELECT referee, referrer FROM incoming_refs WHERE (referee, referrer) > (?1, ?2)
+                 ORDER BY referee, referrer LIMIT ?3",
+            )
+            .map_err(db_error)?;
+        let rows = stmt
+            .query_map(params![cursor.0, cursor.1, limit as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(db_error)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_error)
     }
 
     /// Batch update last_access_time using MAX(old, new).
@@ -1630,18 +1952,7 @@ impl NamedLocalStoreDB {
         let tx = self.write_transaction(&mut conn)?;
 
         for (obj_id, ts) in items {
-            tx.execute(
-                "UPDATE objects SET last_access_time = MAX(last_access_time, ?1)
-                 WHERE obj_id = ?2",
-                params![*ts as i64, obj_id],
-            )
-            .map_err(db_error)?;
-            tx.execute(
-                "UPDATE chunk_items SET last_access_time = MAX(last_access_time, ?1)
-                 WHERE chunk_id = ?2",
-                params![*ts as i64, obj_id],
-            )
-            .map_err(db_error)?;
+            Self::touch_tx(&tx, obj_id, *ts as i64)?;
         }
 
         tx.commit().map_err(db_error)?;

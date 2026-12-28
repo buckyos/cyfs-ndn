@@ -18,7 +18,7 @@ mod tests {
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
-    use ndn_lib::{ChunkHasher, ChunkId, NdnError, ObjId};
+    use ndn_lib::{ChunkHasher, ChunkId, NdnError};
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -139,11 +139,9 @@ mod tests {
         });
 
         // Use a non-chunk object type (cyfile is a file object type)
-        let obj_id =
-            ObjId::new("cyfile:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
-                .unwrap();
-        assert!(!obj_id.is_chunk(), "test obj_id must not be a chunk type");
         let obj_str = r#"{"test": "hello world"}"#;
+        let value = serde_json::from_str(obj_str).unwrap();
+        let obj_id = ndn_lib::build_named_object_by_json("cyfile", &value).0;
 
         // get_object on non-existent → NotFound
         let err = backend.get_object(&obj_id).await.unwrap_err();

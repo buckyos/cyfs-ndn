@@ -534,7 +534,7 @@ Content-Type: application/json
 
 返回该 inode 下被释放的 anchor 总数。这对应 `named_store_gc.md` / `ndm_gc.md` 中 inode 销毁或 orphan 清理的标准入口。
 
-> 重要边界：HTTP 控制面只表达 `named_store` 侧的 anchor 变化；它**不**自动提供 `fs_meta` 与 `named_store` 的跨进程同事务能力。若上层像 `ndm_gc.md` 那样要求"字段改动与 `fs_acquire`/`fs_release` 同事务提交"，该原子性仍需要由同机共享事务、上层 2PC，或其它外部协调机制保证，不能靠 `/_gc/` HTTP 自身隐含获得。
+> 重要边界：HTTP 控制面只表达 `named_store` 侧的 anchor 变化；它**不**自动提供 `fs_meta` 与 `named_store` 的跨进程同事务能力。上层要按 `ndm_gc.md` §6 的顺序使用它：先 `fs_acquire` 新对象，再提交字段改动，最后 `fs_release` 旧对象。
 
 ### 10.8 观测端点
 
@@ -623,10 +623,11 @@ GC 端点复用 §5 的通用错误格式：
 
 - `gc_disabled`：部署未启用 GC 控制面；
 - `out_of_space`：`forced_gc` 清空 class 0 后仍无法满足目标字节数。
+- `not_ready`：还有新增的引用没有送达，或上层暂停了回收，`forced_gc` 推迟执行，稍后重试。
 
 ### 10.11 客户端实现
 
 - **`HttpGcClient`**（`http_gc_client.rs`）：封装所有 `/_gc/` 端点的 reqwest 客户端。
-- **`HttpEdgeRouter`**（`outbox_sender.rs`）：实现 `EdgeRouter` trait，把 outbox 条目通过 `HttpGcClient::apply_edge()` 投递到远端。
-- **`MgrEdgeRouter`**（`outbox_sender.rs`）：实现 `EdgeRouter` trait，通过 `NamedStoreMgr::apply_edge()` 在同机多 bucket 间路由。
+- **同机多 bucket 的投递**（`gc_host.rs`）：不经过 HTTP。`NamedDataMgr` 按父对象当前的状态更新入边，不看消息的先后（见 `named_store_gc.md` §5.8.1）。
+- **跨节点的投递**还没有实现。`/_gc/edge` 按消息内容直接应用，迟到的消息会覆盖更新的状态；启用跨节点投递之前要先补上版本过滤（见 `named_store_multi_node.md` §6.2）。
 - `await_cascade_idle()` 的远端 helper 直接循环调用 `HttpGcClient::outbox_count()` 直到为 0。

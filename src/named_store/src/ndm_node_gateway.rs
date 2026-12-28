@@ -986,6 +986,7 @@ fn chunk_reader_to_channel(
 fn ndm_error_to_status(e: &NdnError) -> (StatusCode, String) {
     match e {
         NdnError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found".to_string()),
+        NdnError::NotReady(_) => (StatusCode::SERVICE_UNAVAILABLE, "not_ready".to_string()),
         NdnError::InvalidParam(_) => (StatusCode::BAD_REQUEST, "invalid_param".to_string()),
         NdnError::InvalidData(_) => (StatusCode::BAD_REQUEST, "invalid_data".to_string()),
         NdnError::InvalidId(_) => (StatusCode::BAD_REQUEST, "invalid_id".to_string()),

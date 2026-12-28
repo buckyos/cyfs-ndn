@@ -104,7 +104,8 @@
 | 内部错误 | HTTP | `error` |
 |---|---:|---|
 | `NotFound` | `404` | `not_found` |
-| `NotReady` | `410` | `session_expired` |
+| `NotReady` 且包含 `410 Gone`（上传会话过期） | `410` | `session_expired` |
+| 其他 `NotReady`（例如回收被推迟，稍后重试） | `503` | `not_ready` |
 | `InvalidParam` | `400` | `invalid_param` |
 | `InvalidData` | `400` | `invalid_data` |
 | `InvalidId` | `400` | `invalid_id` |

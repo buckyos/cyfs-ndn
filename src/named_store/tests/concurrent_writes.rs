@@ -286,10 +286,10 @@ fn concurrent_writes_and_maintenance_preserve_pins_references_and_gc() {
                                 .unwrap();
                         }
                         3 => {
-                            assert_eq!(db.try_evict_object(&root.to_string()).unwrap(), 0);
-                            assert_eq!(db.try_evict_object(&child.to_string()).unwrap(), 0);
+                            assert_eq!(db.try_evict_object(&root.to_string(), 0).unwrap(), 0);
+                            assert_eq!(db.try_evict_object(&child.to_string(), 0).unwrap(), 0);
                             assert_eq!(
-                                db.try_evict_chunk(&pinned_chunk.chunk_id.to_string())
+                                db.try_evict_chunk(&pinned_chunk.chunk_id.to_string(), 0)
                                     .unwrap(),
                                 0
                             );
@@ -299,7 +299,7 @@ fn concurrent_writes_and_maintenance_preserve_pins_references_and_gc() {
                             assert_eq!(stored.chunk_size, chunk.chunk_size);
                             assert_eq!(stored.chunk_state, ChunkStoreState::Completed);
                             assert_eq!(
-                                db.try_evict_chunk(&chunk.chunk_id.to_string()).unwrap(),
+                                db.try_evict_chunk(&chunk.chunk_id.to_string(), 0).unwrap(),
                                 chunk.chunk_size
                             );
                             assert!(db.get_chunk_item(&chunk.chunk_id).is_err());
@@ -307,7 +307,7 @@ fn concurrent_writes_and_maintenance_preserve_pins_references_and_gc() {
                                 .gen_obj_id()
                                 .unwrap();
                             db.set_object(&garbage, "cydir", &body).unwrap();
-                            let candidates = db.list_gc_candidates(100).unwrap();
+                            let candidates = db.list_gc_candidates(100, 0).unwrap();
                             assert!(candidates.iter().any(|(id, _)| id == &garbage.to_string()));
                             assert!(
                                 !candidates
@@ -316,7 +316,7 @@ fn concurrent_writes_and_maintenance_preserve_pins_references_and_gc() {
                                         || id == &child.to_string())
                             );
                             assert_eq!(
-                                db.try_evict_object(&garbage.to_string()).unwrap(),
+                                db.try_evict_object(&garbage.to_string(), 0).unwrap(),
                                 body.len() as u64
                             );
                             assert!(!db.has_object_row(&garbage.to_string()).unwrap());
@@ -349,7 +349,7 @@ fn concurrent_writes_and_maintenance_preserve_pins_references_and_gc() {
     db.unpin(&pinned_chunk.chunk_id.to_obj_id(), "permanent-chunk")
         .unwrap();
     assert_eq!(
-        db.try_evict_chunk(&pinned_chunk.chunk_id.to_string())
+        db.try_evict_chunk(&pinned_chunk.chunk_id.to_string(), 0)
             .unwrap(),
         pinned_chunk.chunk_size
     );
@@ -366,11 +366,11 @@ fn concurrent_writes_and_maintenance_preserve_pins_references_and_gc() {
         0
     );
     assert_eq!(
-        db.try_evict_object(&root.to_string()).unwrap(),
+        db.try_evict_object(&root.to_string(), 0).unwrap(),
         root_body.len() as u64
     );
     assert_eq!(
-        db.try_evict_object(&child.to_string()).unwrap(),
+        db.try_evict_object(&child.to_string(), 0).unwrap(),
         child_body.len() as u64
     );
     assert_eq!(db.outbox_count().unwrap(), 0);

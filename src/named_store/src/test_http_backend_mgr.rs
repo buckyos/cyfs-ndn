@@ -261,13 +261,9 @@ mod tests {
     }
 
     /// Generate a non-chunk object id from an integer index (deterministic, valid hex).
-    fn make_obj_id(index: u64) -> ObjId {
-        // Use the index bytes to fill a 32-byte hash (64 hex chars)
-        let mut hash = [0u8; 32];
-        let bytes = index.to_be_bytes();
-        hash[24..32].copy_from_slice(&bytes);
-        let hex: String = hash.iter().map(|b| format!("{:02x}", b)).collect();
-        ObjId::new(&format!("cyfile:{}", hex)).unwrap()
+    fn obj_id_of(text: &str) -> ObjId {
+        let value = serde_json::from_str(text).unwrap();
+        ndn_lib::build_named_object_by_json("cyfile", &value).0
     }
 
     // ======================== Tests ========================
@@ -281,8 +277,8 @@ mod tests {
         // Put many objects so that Maglev distributes them across stores
         let mut seen_stores = std::collections::HashSet::new();
         for i in 0..30 {
-            let obj_id = make_obj_id(i * 17 + 3);
             let data = format!(r#"{{"index": {}}}"#, i);
+            let obj_id = obj_id_of(&data);
 
             let store_id = target_store_id(mgr, &obj_id).await;
             seen_stores.insert(store_id.clone());
@@ -344,7 +340,7 @@ mod tests {
         let mgr = &env.mgr;
 
         // Object NotFound
-        let obj_id = make_obj_id(0xdeadbeef);
+        let obj_id = obj_id_of(r#"{"never": "stored"}"#);
         let err = mgr.get_object(&obj_id).await.unwrap_err();
         assert!(
             matches!(err, NdnError::NotFound(_)),
@@ -369,8 +365,8 @@ mod tests {
         let env = setup_test_env().await;
         let mgr = &env.mgr;
 
-        let obj_id = make_obj_id(0xaabbccdd);
         let data = r#"{"remove": "me"}"#;
+        let obj_id = obj_id_of(data);
 
         mgr.put_object(&obj_id, data).await.unwrap();
         assert_eq!(mgr.get_object(&obj_id).await.unwrap(), data);
@@ -447,8 +443,8 @@ mod tests {
         let env = setup_test_env().await;
         let mgr = &env.mgr;
 
-        let obj_id = make_obj_id(0x9001);
         let data = r#"{"state": "test"}"#;
+        let obj_id = obj_id_of(data);
 
         // Before put → NotExist
         let state = mgr.query_object_by_id(&obj_id).await.unwrap();
@@ -496,8 +492,8 @@ mod tests {
         // Write objects under epoch 1 layout
         let mut written_objs = Vec::new();
         for i in 0..15 {
-            let obj_id = make_obj_id(0x1000 + i as u64);
             let data = format!(r#"{{"epoch1_index": {}}}"#, i);
+            let obj_id = obj_id_of(&data);
             mgr_inner.put_object(&obj_id, &data).await.unwrap();
             written_objs.push((obj_id, data));
         }
@@ -574,8 +570,8 @@ mod tests {
         }
 
         // New writes go to epoch 2 layout
-        let new_obj_id = make_obj_id(0x2000);
         let new_data = r#"{"epoch": 2}"#;
+        let new_obj_id = obj_id_of(new_data);
         mgr_inner.put_object(&new_obj_id, new_data).await.unwrap();
         assert_eq!(mgr_inner.get_object(&new_obj_id).await.unwrap(), new_data);
     }
@@ -653,19 +649,20 @@ mod tests {
         let mgr = &env.mgr;
 
         // Find an object that routes to store-remote-1
-        let mut remote_obj_id = None;
+        let mut remote_object = None;
         for i in 0..100 {
-            let obj_id = make_obj_id(0x3000 + i as u64);
+            let data = format!(r#"{{"remote": true, "via": "http", "index": {i}}}"#);
+            let obj_id = obj_id_of(&data);
             let store = target_store_id(mgr, &obj_id).await;
             if store == "store-remote-1" {
-                remote_obj_id = Some(obj_id);
+                remote_object = Some((obj_id, data));
                 break;
             }
         }
-        let obj_id = remote_obj_id.expect("couldn't find an obj_id that routes to store-remote-1");
+        let (obj_id, data) =
+            remote_object.expect("couldn't find an object that routes to store-remote-1");
 
-        let data = r#"{"remote": true, "via": "http"}"#;
-        mgr.put_object(&obj_id, data).await.unwrap();
+        mgr.put_object(&obj_id, &data).await.unwrap();
         let got = mgr.get_object(&obj_id).await.unwrap();
         assert_eq!(got, data);
 
@@ -729,8 +726,8 @@ mod tests {
         let env = setup_test_env().await;
         let mgr = &env.mgr;
 
-        let obj_id = make_obj_id(0x4001);
         let data = r#"{"v": 1}"#;
+        let obj_id = obj_id_of(data);
         mgr.put_object(&obj_id, data).await.unwrap();
         assert_eq!(mgr.get_object(&obj_id).await.unwrap(), data);
 
@@ -746,8 +743,8 @@ mod tests {
         let env = setup_test_env().await;
         let mgr = &env.mgr;
 
-        let obj_id = make_obj_id(0x4002);
         let original = r#"{"v": 1}"#;
+        let obj_id = obj_id_of(original);
         mgr.put_object(&obj_id, original).await.unwrap();
 
         let err = mgr
@@ -772,8 +769,8 @@ mod tests {
         let mut chunks = Vec::new();
 
         for i in 0..50 {
-            let obj_id = make_obj_id(0x5000 + i as u64);
             let data = format!(r#"{{"batch_idx": {}, "payload": "{}"}}"#, i, "a".repeat(i));
+            let obj_id = obj_id_of(&data);
             mgr.put_object(&obj_id, &data).await.unwrap();
             objects.push((obj_id, data));
         }
@@ -808,7 +805,7 @@ mod tests {
         let mgr_inner = Arc::try_unwrap(env.mgr).unwrap_or_else(|arc| (*arc).clone());
 
         // Write under epoch 1
-        let obj_id = make_obj_id(0x6001);
+        let obj_id = obj_id_of(r#"{"compact": true}"#);
         mgr_inner
             .put_object(&obj_id, r#"{"compact": true}"#)
             .await
@@ -872,7 +869,7 @@ mod tests {
         let env = setup_test_env().await;
         let mgr = &env.mgr;
 
-        let obj_id = make_obj_id(0x7001);
+        let obj_id = obj_id_of(r#"{"exists": true}"#);
         assert!(!mgr.is_object_exist(&obj_id).await.unwrap());
 
         mgr.put_object(&obj_id, r#"{"exists": true}"#)

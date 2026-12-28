@@ -40,6 +40,15 @@ impl fmt::Display for PinScope {
     }
 }
 
+/// One place of a file system that holds an object: `inode_id` and `field_tag`
+/// name the place, their meaning is up to the file system.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FsAnchor {
+    pub obj_id: ObjId,
+    pub inode_id: u64,
+    pub field_tag: u32,
+}
+
 /// Minimal per-anchor completeness for P0 (root-level only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CascadeStateP0 {
@@ -97,7 +106,7 @@ impl EdgeOp {
     }
 }
 
-/// A cross-bucket edge message (used by outbox sender and apply_edge).
+/// A cross-bucket edge message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EdgeMsg {
     pub op: EdgeOp,
@@ -199,9 +208,14 @@ pub struct ExpandDebug {
     pub last_access_time: u64,
 }
 
-/// GC report after a gc_round.
+/// What an eviction removed.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GcReport {
+    /// Eviction stopped before it was done, because new references had not
+    /// reached the objects they protect. Whatever is left has to wait for a
+    /// later round.
+    #[serde(default)]
+    pub deferred: bool,
     pub freed_bytes: u64,
     pub evicted_objects: u64,
     pub evicted_chunks: u64,

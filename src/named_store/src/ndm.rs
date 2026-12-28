@@ -10,11 +10,14 @@
 /// 1. Try current layout first
 /// 2. If NotFound, try previous layouts
 /// 3. Return the first successful result or final error
-use crate::gc_types::{CascadeStateP0, EdgeMsg, ExpandDebug, MaintenanceReport, PinInfo, PinScope};
+use crate::gc_host::{Buckets, Evicted};
+use crate::gc_types::{
+    CascadeStateP0, EdgeMsg, ExpandDebug, FsAnchor, GcReport, MaintenanceReport, PinInfo, PinScope,
+};
 use crate::{
     ChunkLocalInfo, ChunkStoreState, ChunkWriteOutcome, HttpBackendConfig, LayoutVersion,
     NamedDataStoreBackend, NamedLocalConfig, NamedStore, NamedStoreHttpBackend, ObjectState,
-    SimpleChunkListReader, StoreLayout, StoreTarget,
+    SimpleChunkListReader, StoreLayout, StoreTarget, GC_GRACE_SECS,
 };
 use log::{info, warn};
 use ndn_lib::{
@@ -24,6 +27,7 @@ use ndn_lib::{
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -220,6 +224,9 @@ impl ResolveNextObjCache {
     }
 }
 
+/// Bounds the delivery work of one maintenance round.
+const MAX_EDGES_PER_ROUND: u64 = 100_000;
+
 //Named Data Manager (NDM)
 #[derive(Clone)]
 pub struct NamedDataMgr {
@@ -235,6 +242,13 @@ pub struct NamedDataMgr {
 
     /// Cache for resolve_next_obj results by (obj_id, inner_path).
     resolve_next_obj_cache: Arc<Mutex<ResolveNextObjCache>>,
+
+    /// Whether the references recorded in the current stores were checked, see
+    /// `Buckets::repair_references`. Held during an eviction: one at a time.
+    references_checked: Arc<Mutex<bool>>,
+
+    /// Who paused eviction, see `pause_eviction`.
+    eviction_paused_by: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 /// Random access to the content of a stored file: its chunk or chunk list.
@@ -391,6 +405,8 @@ impl NamedDataMgr {
             resolve_next_obj_cache: Arc::new(Mutex::new(ResolveNextObjCache::new(
                 DEFAULT_RESOLVE_NEXT_OBJ_CACHE_MAX_ENTRIES,
             ))),
+            references_checked: Default::default(),
+            eviction_paused_by: Default::default(),
         }
     }
 
@@ -403,6 +419,8 @@ impl NamedDataMgr {
             resolve_next_obj_cache: Arc::new(Mutex::new(ResolveNextObjCache::new(
                 DEFAULT_RESOLVE_NEXT_OBJ_CACHE_MAX_ENTRIES,
             ))),
+            references_checked: Default::default(),
+            eviction_paused_by: Default::default(),
         }
     }
 
@@ -412,6 +430,7 @@ impl NamedDataMgr {
             let guard = store.lock().await;
             guard.store_id().to_string()
         };
+        *self.references_checked.lock().await = false;
         let mut stores = self.stores.write().await;
         stores.insert(store_id, store);
     }
@@ -428,6 +447,7 @@ impl NamedDataMgr {
     pub async fn add_layout(&self, layout: StoreLayout) {
         let epoch = layout.epoch;
         let version = LayoutVersion { epoch, layout };
+        *self.references_checked.lock().await = false;
 
         let mut versions = self.versions.write().await;
 
@@ -687,24 +707,53 @@ impl NamedDataMgr {
         }
 
         // Now check if the resolved object and all its dependencies are stored
-        self.is_object_fully_stored(&current_obj_id, current_obj_str)
-            .await
+        let mut found = Vec::new();
+        let stored = self
+            .is_object_fully_stored(&current_obj_id, current_obj_str, &mut found)
+            .await;
+        self.refresh_access(found).await;
+        stored
+    }
+
+    /// Whoever finds an object stored may go on to bind it without writing it
+    /// again, so it gets the same grace period as one just written.
+    async fn refresh_access(&self, found: Vec<ObjId>) {
+        let mut by_store: HashMap<String, Vec<String>> = HashMap::new();
+        for version in self.versions.read().await.iter() {
+            for obj_id in &found {
+                if let Some(target) = version.layout.select_primary_target(obj_id) {
+                    by_store.entry(target.store_id).or_default().push(obj_id.to_string());
+                }
+            }
+        }
+        for (store_id, ids) in by_store {
+            let Some(store) = self.get_store(&store_id).await else { continue };
+            let store = store.lock().await;
+            if let Err(e) = store.refresh_access(&ids) {
+                warn!("refresh access time of {} items in {} failed: {}", ids.len(), store_id, e);
+            }
+        }
     }
 
     /// Recursively check if an object and all its strong-referenced children are stored.
+    /// Collects what it finds in `found`.
     fn is_object_fully_stored<'a>(
         &'a self,
         obj_id: &'a ObjId,
         obj_str_hint: Option<String>,
+        found: &'a mut Vec<ObjId>,
     ) -> Pin<Box<dyn Future<Output = NdnResult<bool>> + Send + 'a>> {
         Box::pin(async move {
             if obj_id.is_chunk() {
                 let chunk_id = ChunkId::from_obj_id(obj_id);
                 let (state, _size) = self.query_chunk_state(&chunk_id).await?;
+                if state.can_open_reader() {
+                    found.push(obj_id.clone());
+                }
                 return match state {
                     ChunkStoreState::Completed | ChunkStoreState::LocalLink(_) => Ok(true),
                     ChunkStoreState::SameAs(chunk_list_id) => {
-                        self.is_object_fully_stored(&chunk_list_id, None).await
+                        self.is_object_fully_stored(&chunk_list_id, None, found).await
                     }
                     ChunkStoreState::NotExist => {
                         info!("is_object_stored=false: chunk not found, obj_id={}", obj_id);
@@ -719,10 +768,11 @@ impl NamedDataMgr {
                     Some(s) => s,
                     None => self.get_object(obj_id).await?,
                 };
+                found.push(obj_id.clone());
                 let chunk_list = ChunkList::from_json(obj_str.as_str())?;
                 for chunk_id in chunk_list.body.iter() {
                     let sub_obj_id = chunk_id.to_obj_id();
-                    if !self.is_object_fully_stored(&sub_obj_id, None).await? {
+                    if !self.is_object_fully_stored(&sub_obj_id, None, found).await? {
                         return Ok(false);
                     }
                 }
@@ -744,13 +794,14 @@ impl NamedDataMgr {
                 },
             };
 
+            found.push(obj_id.clone());
             if obj_id.is_file_object() {
                 let file_obj: FileObject = load_named_obj(obj_str.as_str())?;
                 if file_obj.content.is_empty() {
                     return Ok(true);
                 }
                 let content_obj_id = ObjId::new(file_obj.content.as_str())?;
-                return self.is_object_fully_stored(&content_obj_id, None).await;
+                return self.is_object_fully_stored(&content_obj_id, None, found).await;
             }
 
             if obj_id.is_dir_object() {
@@ -762,7 +813,7 @@ impl NamedDataMgr {
                     } else {
                         Some(child_obj_str)
                     };
-                    if !self.is_object_fully_stored(&child_obj_id, hint).await? {
+                    if !self.is_object_fully_stored(&child_obj_id, hint, found).await? {
                         return Ok(false);
                     }
                 }
@@ -777,7 +828,11 @@ impl NamedDataMgr {
     /// Check if object exists (tries all layout versions)
     pub async fn is_object_exist(&self, obj_id: &ObjId) -> NdnResult<bool> {
         let obj_state = self.query_object_by_id(obj_id).await?;
-        Ok(!matches!(obj_state, ObjectState::NotExist))
+        let exists = !matches!(obj_state, ObjectState::NotExist);
+        if exists {
+            self.refresh_access(vec![obj_id.clone()]).await;
+        }
+        Ok(exists)
     }
 
     /// Query object state by id (tries all layout versions)
@@ -1425,58 +1480,138 @@ impl NamedDataMgr {
         }
     }
 
-    /// Delivers ready outbox edges of every store to the store owning each referee.
-    /// Each store lock is released before delivery, so loopback edges cannot deadlock.
+    /// Every store with the layout that says which objects belong to it.
+    async fn buckets(&self) -> NdnResult<Buckets> {
+        let layout = self
+            .current_layout()
+            .await
+            .ok_or_else(|| NdnError::NotFound("no store layout".to_string()))?;
+        let handles: Vec<_> = self.stores.read().await.values().cloned().collect();
+        let mut stores = Vec::with_capacity(handles.len());
+        for store in handles {
+            stores.push(store.lock().await.clone());
+        }
+        Ok(Buckets::new(stores, layout))
+    }
+
+    /// Delivers up to `batch` ready edges of the stores to the store owning
+    /// each referee. Returns the numbers delivered and put off.
     pub async fn deliver_outbox(&self, batch: usize) -> NdnResult<(u64, u64)> {
-        let stores: Vec<_> = self.stores.read().await.values().cloned().collect();
-        let (mut delivered, mut retried) = (0u64, 0u64);
-        for store in stores {
-            let entries = store.lock().await.fetch_outbox_ready(batch).await?;
-            for entry in entries {
-                let result = self.apply_edge(entry.msg.clone()).await;
-                let store_guard = store.lock().await;
-                match result {
-                    Ok(()) => {
-                        store_guard.complete_outbox_entry(entry.seq).await?;
-                        delivered += 1;
+        let delivery = self.buckets().await?.deliver(batch)?;
+        Ok((delivery.delivered, delivery.retried))
+    }
+
+    /// One round of the Zone's GC host: flush LRU, expire pins, drain cascade
+    /// edges, and (only with `evict`) evict what nothing protects.
+    pub async fn maintenance_round(&self, evict: bool) -> NdnResult<MaintenanceReport> {
+        let buckets = self.buckets().await?;
+        let mut report = MaintenanceReport::default();
+        for store in buckets.stores() {
+            store.flush_lru().await?;
+            report.pins_expired += store.expire_pins().await? as u64;
+        }
+        let delivery = buckets.deliver_up_to(MAX_EDGES_PER_ROUND).await?;
+        report.edges_delivered = delivery.delivered;
+        report.edges_retried = delivery.retried;
+        if evict {
+            report.gc = self.evict_unprotected(Duration::from_secs(GC_GRACE_SECS), 0).await?;
+        }
+        Ok(report)
+    }
+
+    /// Evicts objects and chunks that nothing protects and that were not
+    /// written or read within `grace`: one batch per store, or with
+    /// `target_bytes` as many as it takes to free those. This is the only way
+    /// to evict, for the periodic round as for any manual one.
+    ///
+    /// Stops with `deferred` while a new reference cannot reach its store, or
+    /// while eviction is paused.
+    pub async fn evict_unprotected(
+        &self,
+        grace: Duration,
+        target_bytes: u64,
+    ) -> NdnResult<GcReport> {
+        let mut references_checked = self.references_checked.lock().await;
+        let buckets = self.buckets().await?;
+        if !*references_checked {
+            buckets.repair_references().await?;
+            *references_checked = true;
+        }
+        let mut report = GcReport::default();
+        for (index, bucket) in buckets.stores().iter().enumerate() {
+            let Some(store) = self.get_store(bucket.store_id()).await else { continue };
+            // Keeps a chunk from being written again before its file is gone.
+            let store = store.lock().await;
+            loop {
+                let remaining = target_bytes.saturating_sub(report.freed_bytes);
+                if target_bytes > 0 && remaining == 0 {
+                    return Ok(report);
+                }
+                if self.eviction_paused() {
+                    report.deferred = true;
+                    return Ok(report);
+                }
+                let Some(evicted) =
+                    Self::evict_when_settled(&buckets, index, grace.as_secs(), remaining).await?
+                else {
+                    report.deferred = true;
+                    return Ok(report);
+                };
+                for chunk_id in &evicted.chunks {
+                    if let Err(e) = store.backend().remove_chunk(chunk_id).await {
+                        warn!("GC: chunk {} row dropped but its bytes were not removed: {}", chunk_id.to_string(), e);
                     }
-                    Err(e) => {
-                        warn!("deliver edge seq={} failed: {}", entry.seq, e);
-                        store_guard.retry_outbox_entry(entry.seq).await?;
-                        retried += 1;
-                    }
+                }
+                let evicted = evicted.report;
+                report.freed_bytes += evicted.freed_bytes;
+                report.evicted_objects += evicted.evicted_objects;
+                report.evicted_chunks += evicted.evicted_chunks;
+                report.skipped_protected += evicted.skipped_protected;
+                if target_bytes == 0 || evicted.evicted_objects + evicted.evicted_chunks == 0 {
+                    break;
                 }
             }
         }
-        Ok((delivered, retried))
+        Ok(report)
     }
 
-    /// One round of the Zone's GC host: drain cascade edges, flush LRU, expire
-    /// pins, and (only with `evict`) evict class-0 objects.
-    pub async fn maintenance_round(&self, evict: bool) -> NdnResult<MaintenanceReport> {
-        let mut report = MaintenanceReport::default();
-        loop {
-            let (delivered, retried) = self.deliver_outbox(256).await?;
-            report.edges_delivered += delivered;
-            report.edges_retried += retried;
-            if delivered == 0 || report.edges_delivered >= 100_000 {
+    /// Nothing is evicted through this manager until `owner` calls
+    /// `resume_eviction`: for a holder of objects that has yet to register
+    /// what it holds. Pausing twice is the same as once.
+    pub fn pause_eviction(&self, owner: &str) {
+        self.eviction_paused_by.lock().unwrap().insert(owner.to_string());
+    }
+
+    pub fn resume_eviction(&self, owner: &str) {
+        self.eviction_paused_by.lock().unwrap().remove(owner);
+    }
+
+    fn eviction_paused(&self) -> bool {
+        let owners = self.eviction_paused_by.lock().unwrap();
+        if !owners.is_empty() {
+            info!("GC: eviction is paused by {:?}", owners);
+        }
+        !owners.is_empty()
+    }
+
+    /// Pins taken since the last delivery leave new edges behind; those are
+    /// delivered here, a few times over if more keep coming.
+    async fn evict_when_settled(
+        buckets: &Buckets,
+        index: usize,
+        grace_secs: u64,
+        target_bytes: u64,
+    ) -> NdnResult<Option<Evicted>> {
+        for _ in 0..8 {
+            if let Some(evicted) = buckets.evict_batch(index, grace_secs, target_bytes)? {
+                return Ok(Some(evicted));
+            }
+            if buckets.deliver_up_to(MAX_EDGES_PER_ROUND).await?.delivered == 0 {
                 break;
             }
         }
-        let stores: Vec<_> = self.stores.read().await.values().cloned().collect();
-        for store in stores {
-            let store_guard = store.lock().await;
-            store_guard.flush_lru().await?;
-            report.pins_expired += store_guard.expire_pins().await? as u64;
-            if evict {
-                let gc = store_guard.gc_round(0).await?;
-                report.gc.freed_bytes += gc.freed_bytes;
-                report.gc.evicted_objects += gc.evicted_objects;
-                report.gc.evicted_chunks += gc.evicted_chunks;
-                report.gc.skipped_protected += gc.skipped_protected;
-            }
-        }
-        Ok(report)
+        warn!("GC: references are still being delivered, eviction deferred");
+        Ok(None)
     }
 
     /// Acquire an fs anchor in the bucket owning `obj_id`.
@@ -1497,6 +1632,37 @@ impl NamedDataMgr {
             .ok_or_else(|| NdnError::NotFound("no store for fs_release".to_string()))?;
         let store_guard = store.lock().await;
         store_guard.fs_release(obj_id, inode_id, field_tag).await
+    }
+
+    /// Registers many fs anchors, each in the bucket owning its object.
+    pub async fn fs_acquire_many(&self, anchors: &[FsAnchor]) -> NdnResult<()> {
+        self.buckets().await?.fs_acquire_many(anchors)
+    }
+
+    /// Releases many fs anchors, in whichever bucket they are.
+    pub async fn fs_release_many(&self, anchors: &[FsAnchor]) -> NdnResult<()> {
+        for store in self.buckets().await?.stores() {
+            store.db().fs_release_many(anchors)?;
+        }
+        Ok(())
+    }
+
+    /// Up to `limit` fs anchors with a tag in `tags`, continuing past `after`.
+    /// Fewer than `limit` means there are no more.
+    pub async fn list_fs_anchors(
+        &self,
+        tags: RangeInclusive<u32>,
+        after: Option<&FsAnchor>,
+        limit: usize,
+    ) -> NdnResult<Vec<FsAnchor>> {
+        let mut page = Vec::new();
+        for store in self.buckets().await?.stores() {
+            page.extend(store.db().list_fs_anchors(&tags, after, limit)?);
+        }
+        page.sort_by_cached_key(|a| (a.obj_id.to_string(), a.inode_id, a.field_tag));
+        page.dedup();
+        page.truncate(limit);
+        Ok(page)
     }
 
     /// Release all fs anchors for a given inode across all stores.
@@ -1527,52 +1693,45 @@ impl NamedDataMgr {
             .await
     }
 
-    /// Run forced GC across all stores until target_bytes freed.
+    /// Evicts until `target_bytes` are freed, under the same conditions as a
+    /// maintenance round.
     pub async fn forced_gc_until(&self, target_bytes: u64) -> NdnResult<u64> {
-        let stores = self.stores.read().await;
-        let mut total_freed = 0u64;
-        for store in stores.values() {
-            if total_freed >= target_bytes {
-                break;
-            }
-            let store_guard = store.lock().await;
-            let remaining = target_bytes - total_freed;
-            match store_guard.forced_gc_until(remaining).await {
-                Ok(freed) => total_freed += freed,
-                Err(_) => {
-                    // This store couldn't free enough, try next
-                    if let Ok(report) = store_guard.gc_round(remaining).await {
-                        total_freed += report.freed_bytes;
-                    }
-                }
-            }
+        if target_bytes == 0 {
+            return Ok(0);
         }
-        if total_freed >= target_bytes {
-            Ok(total_freed)
+        self.maintenance_round(false).await?;
+        let report = self
+            .evict_unprotected(Duration::from_secs(GC_GRACE_SECS), target_bytes)
+            .await?;
+        if report.freed_bytes >= target_bytes {
+            Ok(report.freed_bytes)
+        } else if report.deferred {
+            Err(NdnError::NotReady(format!(
+                "freed {} bytes of {}; eviction is deferred, try again",
+                report.freed_bytes, target_bytes
+            )))
         } else {
             Err(NdnError::IoError(format!(
                 "ENOSPC: freed {} bytes but needed {}; no class-0 owned bytes left to evict",
-                total_freed, target_bytes
+                report.freed_bytes, target_bytes
             )))
         }
     }
 
     /// Register a SameAs relationship: big_chunk_id content equals chunk_list_id.
+    /// The list has to be stored first.
     pub async fn add_chunk_by_same_as(
         &self,
         big_chunk_id: &ChunkId,
         big_chunk_size: u64,
         chunk_list_id: &ObjId,
     ) -> NdnResult<()> {
-        let obj_id = big_chunk_id.to_obj_id();
         let store = self
-            .select_store_for_write(&obj_id)
+            .select_store_for_write(&big_chunk_id.to_obj_id())
             .await
             .ok_or_else(|| NdnError::NotFound("no store for same_as".to_string()))?;
-        let store_guard = store.lock().await;
-        store_guard
-            .add_chunk_by_same_as(big_chunk_id, big_chunk_size, chunk_list_id)
-            .await
+        store.lock().await.ensure_writable()?;
+        self.buckets().await?.map_same_as(big_chunk_id, big_chunk_size, chunk_list_id)
     }
 
     /// Sum of outbox counts across all stores.
@@ -1825,3 +1984,7 @@ mod test_store_mgr;
 #[cfg(test)]
 #[path = "test_store_init.rs"]
 mod test_store_init;
+
+#[cfg(test)]
+#[path = "test_gc_host.rs"]
+mod test_gc_host;

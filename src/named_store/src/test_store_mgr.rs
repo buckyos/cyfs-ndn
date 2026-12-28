@@ -391,9 +391,15 @@ async fn same_as_reader_preserves_order_offsets_and_rejects_cycles() {
         .unwrap()
         .gen_obj_id();
     mgr.put_object(&cyclic_id, &body).await.unwrap();
-    mgr.add_chunk_by_same_as(&parent, bytes.len() as u64, &cyclic_id)
-        .await
-        .unwrap();
+    assert!(matches!(
+        mgr.add_chunk_by_same_as(&parent, bytes.len() as u64, &cyclic_id).await,
+        Err(NdnError::InvalidData(_))
+    ));
+    // Older versions accepted it.
+    let mut item = crate::ChunkItem::new(&parent, bytes.len() as u64);
+    item.chunk_state = ChunkStoreState::SameAs(cyclic_id);
+    let store = mgr.select_store_for_write(&parent.to_obj_id()).await.unwrap();
+    store.lock().await.db().set_chunk_item(&item).unwrap();
     assert!(matches!(
         mgr.open_chunk_reader(&parent, 0).await,
         Err(NdnError::InvalidData(_))

@@ -769,6 +769,7 @@ fn parse_range_offset(req: &http::Request<BoxBody<Bytes, ServerError>>) -> u64 {
 fn ndn_error_to_status(e: &NdnError) -> (StatusCode, String) {
     match e {
         NdnError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found".to_string()),
+        NdnError::NotReady(_) => (StatusCode::SERVICE_UNAVAILABLE, "not_ready".to_string()),
         NdnError::InvalidObjType(_) => (StatusCode::BAD_REQUEST, "invalid_obj_type".to_string()),
         NdnError::InvalidParam(_) => (StatusCode::BAD_REQUEST, "invalid_param".to_string()),
         NdnError::InvalidData(_) => (StatusCode::BAD_REQUEST, "invalid_data".to_string()),

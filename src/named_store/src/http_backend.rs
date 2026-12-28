@@ -491,6 +491,7 @@ fn map_http_error(status: StatusCode, body: &str) -> NdnError {
 
         return match error_code {
             "not_found" => NdnError::NotFound(message.to_string()),
+            "not_ready" => NdnError::NotReady(message.to_string()),
             "verify_failed" => NdnError::VerifyError(message.to_string()),
             "permission_denied" => NdnError::PermissionDenied(message.to_string()),
             "invalid_obj_type" => NdnError::InvalidObjType(message.to_string()),

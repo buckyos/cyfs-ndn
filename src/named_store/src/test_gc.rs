@@ -266,7 +266,7 @@ fn test_gc_evicts_class0_preserves_class1_class2() {
     assert_expand(&db, &referenced_obj, 1, true, ItemState::Present);
 
     // GC: try to evict everything
-    let candidates = db.list_gc_candidates(100).unwrap();
+    let candidates = db.list_gc_candidates(100, 0).unwrap();
     // Only free_obj should be a candidate
     let candidate_ids: Vec<&str> = candidates.iter().map(|(id, _)| id.as_str()).collect();
     assert!(candidate_ids.contains(&free_obj.to_string().as_str()));
@@ -274,7 +274,7 @@ fn test_gc_evicts_class0_preserves_class1_class2() {
     assert!(!candidate_ids.contains(&referenced_obj.to_string().as_str()));
 
     // Actually evict
-    let freed = db.try_evict_object(&free_obj.to_string()).unwrap();
+    let freed = db.try_evict_object(&free_obj.to_string(), 0).unwrap();
     assert!(freed > 0);
 
     // Verify free_obj is gone
@@ -304,8 +304,8 @@ fn test_gc_full_cycle_pin_unpin_evict() {
     drain_outbox(&db);
 
     // Both protected
-    assert!(db.try_evict_object(&root.to_string()).unwrap() == 0);
-    assert!(db.try_evict_object(&child.to_string()).unwrap() == 0);
+    assert!(db.try_evict_object(&root.to_string(), 0).unwrap() == 0);
+    assert!(db.try_evict_object(&child.to_string(), 0).unwrap() == 0);
 
     // Unpin
     db.unpin(&root, "user").unwrap();
@@ -316,9 +316,9 @@ fn test_gc_full_cycle_pin_unpin_evict() {
     assert_expand(&db, &child, 0, false, ItemState::Present);
 
     // GC should succeed on both
-    let freed_root = db.try_evict_object(&root.to_string()).unwrap();
+    let freed_root = db.try_evict_object(&root.to_string(), 0).unwrap();
     assert!(freed_root > 0);
-    let freed_child = db.try_evict_object(&child.to_string()).unwrap();
+    let freed_child = db.try_evict_object(&child.to_string(), 0).unwrap();
     assert!(freed_child > 0);
 
     assert!(!db.has_object_row(&root.to_string()).unwrap());
@@ -679,9 +679,9 @@ fn test_gc_single_bucket_end_to_end() {
     assert_expand(&db, &leaf, 1, true, ItemState::Present); // children_expanded=true (expansion attempted, no parseable children)
 
     // None should be GC-able
-    assert_eq!(db.try_evict_object(&root.to_string()).unwrap(), 0);
-    assert_eq!(db.try_evict_object(&mid.to_string()).unwrap(), 0);
-    assert_eq!(db.try_evict_object(&leaf.to_string()).unwrap(), 0);
+    assert_eq!(db.try_evict_object(&root.to_string(), 0).unwrap(), 0);
+    assert_eq!(db.try_evict_object(&mid.to_string(), 0).unwrap(), 0);
+    assert_eq!(db.try_evict_object(&leaf.to_string(), 0).unwrap(), 0);
 
     // Unpin
     db.unpin(&root, "user").unwrap();
@@ -695,9 +695,9 @@ fn test_gc_single_bucket_end_to_end() {
     assert_expand(&db, &leaf, 0, false, ItemState::Present);
 
     // GC all
-    let f1 = db.try_evict_object(&leaf.to_string()).unwrap();
-    let f2 = db.try_evict_object(&mid.to_string()).unwrap();
-    let f3 = db.try_evict_object(&root.to_string()).unwrap();
+    let f1 = db.try_evict_object(&leaf.to_string(), 0).unwrap();
+    let f2 = db.try_evict_object(&mid.to_string(), 0).unwrap();
+    let f3 = db.try_evict_object(&root.to_string(), 0).unwrap();
     assert!(f1 > 0);
     assert!(f2 > 0);
     assert!(f3 > 0);
@@ -825,7 +825,7 @@ fn test_gc_double_check_protects() {
     assert_expand(&db, &obj, 0, false, ItemState::Present);
 
     // list candidates
-    let cands = db.list_gc_candidates(100).unwrap();
+    let cands = db.list_gc_candidates(100, 0).unwrap();
     assert!(!cands.is_empty());
 
     // Now pin it (simulating race: candidate listed but protection added before evict)
@@ -833,7 +833,7 @@ fn test_gc_double_check_protects() {
     assert_expand(&db, &obj, 2, false, ItemState::Present);
 
     // try_evict should return 0 (double-check catches it)
-    let freed = db.try_evict_object(&obj.to_string()).unwrap();
+    let freed = db.try_evict_object(&obj.to_string(), 0).unwrap();
     assert_eq!(freed, 0);
     assert!(db.has_object_row(&obj.to_string()).unwrap());
 }
@@ -1131,7 +1131,7 @@ fn test_gc_ignores_zero_owned_bytes_rows() {
     drain_outbox(&db);
 
     // Shadow with class 0 should NOT appear in candidates
-    let candidates = db.list_gc_candidates(100).unwrap();
+    let candidates = db.list_gc_candidates(100, 0).unwrap();
     let ids: Vec<&str> = candidates.iter().map(|(id, _)| id.as_str()).collect();
     assert!(
         !ids.contains(&shadow_obj.to_string().as_str()),
@@ -1142,7 +1142,7 @@ fn test_gc_ignores_zero_owned_bytes_rows() {
     let real_obj = dir_id("zb_real");
     db.set_object(&real_obj, "cydir", "{\"data\": true}")
         .unwrap();
-    let candidates2 = db.list_gc_candidates(100).unwrap();
+    let candidates2 = db.list_gc_candidates(100, 0).unwrap();
     let ids2: Vec<&str> = candidates2.iter().map(|(id, _)| id.as_str()).collect();
     assert!(ids2.contains(&real_obj.to_string().as_str()));
 }
@@ -1580,7 +1580,7 @@ fn test_chunk_gc_respects_retention_and_grace() {
     db.pin(&file, "bucket:x", PinScope::Recursive, None).unwrap();
     drain_outbox(&db);
     assert!(chunk_candidates(&db, 3600).is_empty(), "a retained chunk and a fresh one are no candidates");
-    assert_eq!(db.try_evict_chunk(&old.to_string()).unwrap(), 0);
+    assert_eq!(db.try_evict_chunk(&old.to_string(), 0).unwrap(), 0);
 
     db.unpin(&file, "bucket:x").unwrap();
     drain_outbox(&db);
@@ -1591,7 +1591,7 @@ fn test_chunk_gc_respects_retention_and_grace() {
     assert!(chunk_candidates(&db, 3600).is_empty(), "an active lease protects the chunk");
     db.unpin(&old.to_obj_id(), "lease:x").unwrap();
 
-    assert_eq!(db.try_evict_chunk(&old.to_string()).unwrap(), 4096);
+    assert_eq!(db.try_evict_chunk(&old.to_string(), 0).unwrap(), 4096);
     assert!(db.get_chunk_item(&old).is_err());
     assert!(db.get_chunk_item(&fresh).is_ok());
 }

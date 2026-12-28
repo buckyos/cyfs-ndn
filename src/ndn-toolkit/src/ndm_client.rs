@@ -772,6 +772,7 @@ fn map_http_error(status: StatusCode, body: &str) -> NdnError {
         let message = json.get("message").and_then(|v| v.as_str()).unwrap_or(body);
         return match code {
             "not_found" => NdnError::NotFound(message.to_string()),
+            "not_ready" => NdnError::NotReady(message.to_string()),
             "invalid_param" => NdnError::InvalidParam(message.to_string()),
             "invalid_data" => NdnError::InvalidData(message.to_string()),
             "invalid_id" => NdnError::InvalidId(message.to_string()),

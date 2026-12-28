@@ -397,28 +397,11 @@ fn parse_known<T: serde::de::DeserializeOwned>(obj_type: &str, obj_data: &str) -
 
 impl KnownStandardObject {
     pub fn from_obj_data(obj_id: &ObjId, obj_data: &str) -> NdnResult<Self> {
-        //TODO:support obj_data is jwt
         let obj_type = obj_id.obj_type.as_str();
 
         match obj_type {
-            OBJ_TYPE_DIR => {
-                let dir_obj: DirObject = serde_json::from_str(obj_data).map_err(|e| {
-                    NdnError::InvalidParam(format!(
-                        "parse dir object from json failed: {}",
-                        e.to_string()
-                    ))
-                })?;
-                return Ok(KnownStandardObject::Dir(dir_obj, obj_data.to_string()));
-            }
-            OBJ_TYPE_FILE => {
-                let file_obj: FileObject = serde_json::from_str(obj_data).map_err(|e| {
-                    NdnError::InvalidParam(format!(
-                        "parse file object from json failed: {}",
-                        e.to_string()
-                    ))
-                })?;
-                return Ok(KnownStandardObject::File(file_obj, obj_data.to_string()));
-            }
+            OBJ_TYPE_DIR => Ok(KnownStandardObject::Dir(parse_known(obj_type, obj_data)?, obj_data.to_string())),
+            OBJ_TYPE_FILE => Ok(KnownStandardObject::File(parse_known(obj_type, obj_data)?, obj_data.to_string())),
             OBJ_TYPE_CHUNK_LIST => {
                 let chunk_list = ChunkList::from_json(obj_data)?;
                 return Ok(KnownStandardObject::ChunkList(
@@ -454,6 +437,25 @@ impl KnownStandardObject {
                 )));
             }
         }
+    }
+
+    /// Everything the object keeps alive: its children, and through the
+    /// children embedded in its text whatever those keep, since an embedded
+    /// child need not be stored on its own.
+    pub fn retained_objs(&self) -> NdnResult<Vec<ObjId>> {
+        let mut retained = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = std::collections::VecDeque::from(self.get_child_objs()?);
+        while let Some((id, body)) = pending.pop_front() {
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            if let Some(Ok(known)) = body.map(|body| Self::from_obj_data(&id, &body)) {
+                pending.extend(known.get_child_objs().unwrap_or_default());
+            }
+            retained.push(id);
+        }
+        Ok(retained)
     }
 
     //应该返回一个迭代器?
@@ -533,6 +535,34 @@ mod tests {
         let known = KnownStandardObject::from_obj_data(&msg_id, &msg_str).unwrap();
         let children: Vec<ObjId> = known.get_child_objs().unwrap().into_iter().map(|(id, _)| id).collect();
         assert_eq!(children, vec![attachment]);
+    }
+
+    #[test]
+    fn embedded_children_are_retained_and_named_by_the_directory_id() {
+        let mut file = FileObject::default();
+        file.content = "sha256:0123456789abcdef0123456789abcdef".to_string();
+        let (file_id, file_str) = file.gen_obj_id();
+        let mut dir = DirObject::new(Some("d".to_string()));
+        dir.object_map.insert(
+            "f".to_string(),
+            SimpleMapItem::Object(OBJ_TYPE_FILE.to_string(), serde_json::from_str(&file_str).unwrap()),
+        );
+        let (dir_id, canonical) = dir.gen_obj_id().unwrap();
+        let embedded = serde_json::to_string(&dir).unwrap();
+        assert_ne!(embedded, canonical);
+        for text in [&canonical, &embedded] {
+            verify_object_content(&dir_id, text).unwrap();
+        }
+        let retained = KnownStandardObject::from_obj_data(&dir_id, &embedded).unwrap().retained_objs().unwrap();
+        assert_eq!(retained, vec![file_id.clone(), ObjId::new(&file.content).unwrap()]);
+
+        let other = DirObject::new(Some("other".to_string())).gen_obj_id().unwrap().0;
+        assert!(matches!(verify_object_content(&other, &embedded), Err(NdnError::InvalidId(_))));
+        let list = ChunkList::from_chunk_list(vec![ChunkId::from_mix_hash_result(5, &[1; 32], ChunkType::Mix256)]).unwrap();
+        let (list_id, list_str) = list.gen_obj_id();
+        verify_object_content(&list_id, &list_str).unwrap();
+        assert!(verify_object_content(&list_id, "[]").is_err());
+        assert!(verify_object_content(&file_id, &list_str).is_err());
     }
 
     #[test]

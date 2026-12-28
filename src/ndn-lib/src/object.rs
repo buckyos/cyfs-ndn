@@ -1,4 +1,4 @@
-use crate::{ChunkType, HashMethod, NdnError, NdnResult};
+use crate::{ChunkList, ChunkType, HashMethod, NdnError, NdnResult, SimpleMapItem};
 use crate::{
     OBJ_TYPE_CHUNK_LIST, OBJ_TYPE_DIR, OBJ_TYPE_FILE, OBJ_TYPE_LIST, OBJ_TYPE_OBJMAP,
     OBJ_TYPE_PACK, OBJ_TYPE_PKG,
@@ -440,6 +440,42 @@ pub fn load_named_object_from_obj_str(obj_str: &str) -> NdnResult<serde_json::Va
             .map_err(|e| NdnError::DecodeError(format!("decode jwt failed:{}", e.to_string())))?;
         return Ok(claims);
     }
+}
+
+/// Checks that `obj_str`, JSON or JWT, is the content `obj_id` names.
+pub fn verify_object_content(obj_id: &ObjId, obj_str: &str) -> NdnResult<()> {
+    let matches = if obj_id.is_chunk() {
+        return Err(NdnError::InvalidObjType(obj_id.to_string()));
+    } else if obj_id.is_chunk_list() {
+        ChunkList::from_json(obj_str)?.gen_obj_id().0 == *obj_id
+    } else {
+        let mut value = load_named_object_from_obj_str(obj_str)?;
+        verify_named_object(obj_id, &value)
+            || (obj_id.is_dir_object()
+                && name_embedded_items(&mut value)?
+                && verify_named_object(obj_id, &value))
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(NdnError::InvalidId(format!("content does not match object id {obj_id}")))
+    }
+}
+
+/// A directory may carry children in its text, while its ID is computed over
+/// their IDs. Replaces each such child by its ID; false when there is none.
+fn name_embedded_items(dir: &mut serde_json::Value) -> NdnResult<bool> {
+    let mut found = false;
+    let items = dir.get_mut("body").and_then(|body| body.as_object_mut());
+    for item in items.into_iter().flat_map(|body| body.values_mut()) {
+        if item.is_object() {
+            let embedded: SimpleMapItem = serde_json::from_value(item.take())
+                .map_err(|e| NdnError::InvalidData(format!("invalid directory item: {e}")))?;
+            *item = serde_json::Value::String(embedded.get_obj_id()?.0.to_string());
+            found = true;
+        }
+    }
+    Ok(found)
 }
 
 pub fn named_obj_str_to_jwt(

@@ -1,6 +1,7 @@
 mod backend;
 mod chunk_list_reader;
 mod diff_chunk_list;
+mod gc_host;
 mod gc_types;
 pub mod http_backend;
 pub mod http_gc_client;
@@ -11,7 +12,6 @@ mod named_store;
 mod ndm;
 mod ndm_node_gateway;
 mod ndm_zone_gateway;
-mod outbox_sender;
 mod store_db;
 mod store_http_gateway;
 mod store_layout;
@@ -32,13 +32,10 @@ pub use http_backend::{HttpBackendConfig, NamedStoreHttpBackend};
 pub use http_gc_client::{HttpGcClient, HttpGcClientConfig};
 pub use limit_reader::*;
 pub use local_fs_backend::{LocalFsBackend, LocalFsBackendConfig};
-pub use named_store::{NamedLocalConfig, NamedLocalStore, NamedStore, ObjectState};
+pub use named_store::{GC_GRACE_SECS, NamedLocalConfig, NamedLocalStore, NamedStore, ObjectState};
 pub use ndm::*;
 pub use ndm_node_gateway::{chunk_reader_to_body, NamedDataMgrNodeGateway, NdmNodeGatewayConfig};
 pub use ndm_zone_gateway::{NamedDataMgrZoneGateway, NdmZoneGatewayConfig};
-pub use outbox_sender::{
-    EdgeRouter, HttpEdgeRouter, LoopbackRouter, MgrEdgeRouter, OutboxSender, OutboxSenderConfig,
-};
 pub use store_db::{ChunkItem, ChunkLocalInfo, ChunkStoreState, NamedLocalStoreDB};
 pub use store_http_gateway::NamedStoreMgrHttpGateway;
 pub use store_layout::*;

@@ -5,12 +5,13 @@ use crate::lru_hot_table::LruHotTable;
 use crate::store_db::{ChunkItem, ChunkLocalInfo, ChunkStoreState, NamedLocalStoreDB};
 use log::{debug, warn};
 use ndn_lib::{
-    calc_quick_hash, ChunkId, ChunkReader, NdnError, NdnResult, ObjId, CHUNK_DEFAULT_SIZE,
+    calc_quick_hash, verify_object_content, ChunkId, ChunkReader, NdnError, NdnResult, ObjId,
+    CHUNK_DEFAULT_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
@@ -44,9 +45,11 @@ pub enum ObjectState {
 /// Default relatime threshold: 60 seconds between DB flushes for the same key.
 const LRU_RELATIME_THRESHOLD_SECS: u64 = 60;
 
-/// Unretained chunk bytes live at least this long after their last write or
-/// read: the window an upload has to bind (or lease) the object it belongs to.
-pub const CHUNK_GC_GRACE_SECS: u64 = 24 * 3600;
+/// Unretained objects and chunks live at least this long after their last
+/// write or read: the window a writer has to bind (or lease) them.
+pub const GC_GRACE_SECS: u64 = 24 * 3600;
+/// Finding an item stored restarts its grace period once this much is used up.
+const GC_GRACE_REFRESH_SECS: u64 = GC_GRACE_SECS / 2;
 
 /// 通用 Named Store：使用 `NamedDataStoreBackend` 进行 chunk I/O，
 /// 使用 `NamedLocalStoreDB` 管理元数据（chunk 状态、GC、pin、outbox 等）。
@@ -65,6 +68,10 @@ pub struct NamedStore {
 impl NamedStore {
     pub fn store_id(&self) -> &str {
         &self.store_id
+    }
+
+    pub(crate) fn db(&self) -> &NamedLocalStoreDB {
+        &self.db
     }
 
     pub fn backend(&self) -> &Arc<dyn NamedDataStoreBackend> {
@@ -216,8 +223,13 @@ impl NamedStore {
         Ok(obj_str)
     }
 
+    /// Stores an object. Its ID must be the one its content gives: the GC
+    /// relies on references between objects never forming a cycle.
     pub async fn put_object(&self, obj_id: &ObjId, obj_data: &str) -> NdnResult<()> {
         self.ensure_writable()?;
+        if self.db.get_object_state(&obj_id.to_string())?.as_deref() != Some("present") {
+            verify_object_content(obj_id, obj_data)?;
+        }
         self.db
             .set_object(obj_id, obj_id.obj_type.as_str(), obj_data)
     }
@@ -491,6 +503,8 @@ impl NamedStore {
         {
             let chunk_item = ChunkItem::new_completed(chunk_id, chunk_size);
             self.db.set_chunk_item(&chunk_item)?;
+        } else {
+            self.db.refresh_access(&[chunk_id.to_string()], GC_GRACE_REFRESH_SECS)?;
         }
 
         Ok(outcome)
@@ -504,29 +518,6 @@ impl NamedStore {
         let reader: ChunkReader = Box::pin(std::io::Cursor::new(chunk_data.to_vec()));
         self.put_chunk_by_reader(chunk_id, chunk_size, reader)
             .await?;
-        Ok(())
-    }
-
-    /// 物化大 chunk 的 SameAs 关系：big_chunk_id 的内容等价于 chunk_list_id 指向的 ChunkList 拼接。
-    ///
-    /// 写入 state='present', owned_bytes=0, logical_size=big_chunk_size, SameAs(chunk_list_id)。
-    /// 后续 GC 的 parse_obj_refs(big_chunk) 会返回 [chunk_list_id]。
-    pub async fn add_chunk_by_same_as(
-        &self,
-        big_chunk_id: &ChunkId,
-        big_chunk_size: u64,
-        chunk_list_id: &ObjId,
-    ) -> NdnResult<()> {
-        self.ensure_writable()?;
-
-        let chunk_item = ChunkItem {
-            chunk_id: big_chunk_id.clone(),
-            chunk_size: big_chunk_size,
-            chunk_state: ChunkStoreState::SameAs(chunk_list_id.clone()),
-            create_time: current_unix_ts(),
-            update_time: current_unix_ts(),
-        };
-        self.db.set_chunk_item(&chunk_item)?;
         Ok(())
     }
 
@@ -593,110 +584,12 @@ impl NamedStore {
         Ok(())
     }
 
-    pub async fn run_background_gc(&self) -> NdnResult<GcReport> {
-        self.flush_lru().await?;
-        let expired = self.db.expire_pins().unwrap_or(0);
-        if expired > 0 {
-            debug!("GC: expired {} pins", expired);
+    /// Restarts the grace period of items found in this store.
+    pub(crate) fn refresh_access(&self, ids: &[String]) -> NdnResult<()> {
+        if self.read_only {
+            return Ok(());
         }
-        self.gc_round(0).await
-    }
-
-    pub async fn gc_round(&self, target_bytes: u64) -> NdnResult<GcReport> {
-        let mut report = GcReport::default();
-        let batch_size = 100;
-
-        loop {
-            let candidates = self.db.list_gc_candidates(batch_size)?;
-            if candidates.is_empty() {
-                break;
-            }
-
-            for (obj_id_str, _owned_bytes) in &candidates {
-                let freed = self.db.try_evict_object(obj_id_str)?;
-                if freed > 0 {
-                    if let Ok(obj_id) = ObjId::new(obj_id_str) {
-                        if obj_id.is_chunk() {
-                            let chunk_id = ChunkId::from_obj_id(&obj_id);
-                            let _ = self.backend.remove_chunk(&chunk_id).await;
-                            report.evicted_chunks += 1;
-                        } else {
-                            report.evicted_objects += 1;
-                        }
-                    }
-                    report.freed_bytes += freed;
-                } else {
-                    report.skipped_protected += 1;
-                }
-
-                if target_bytes > 0 && report.freed_bytes >= target_bytes {
-                    return Ok(report);
-                }
-            }
-
-            if target_bytes == 0 {
-                break;
-            }
-        }
-
-        self.gc_chunks(target_bytes, CHUNK_GC_GRACE_SECS, &mut report).await?;
-        Ok(report)
-    }
-
-    /// Chunk bytes are owned by `chunk_items`, not `objects` (GC design §4.1).
-    pub(crate) async fn gc_chunks(&self, target_bytes: u64, grace_secs: u64, report: &mut GcReport) -> NdnResult<()> {
-        let batch_size = 100;
-        loop {
-            if target_bytes > 0 && report.freed_bytes >= target_bytes {
-                return Ok(());
-            }
-            let candidates = self.db.list_chunk_gc_candidates(batch_size, grace_secs)?;
-            if candidates.is_empty() {
-                return Ok(());
-            }
-            for (chunk_id_str, _owned_bytes) in &candidates {
-                let freed = self.db.try_evict_chunk(chunk_id_str)?;
-                if freed == 0 {
-                    report.skipped_protected += 1;
-                    continue;
-                }
-                if let Ok(chunk_id) = ChunkId::new(chunk_id_str) {
-                    if let Err(e) = self.backend.remove_chunk(&chunk_id).await {
-                        warn!("GC: chunk {} row dropped but its bytes were not removed: {}", chunk_id_str, e);
-                    }
-                }
-                report.evicted_chunks += 1;
-                report.freed_bytes += freed;
-                if target_bytes > 0 && report.freed_bytes >= target_bytes {
-                    return Ok(());
-                }
-            }
-            if target_bytes == 0 {
-                return Ok(());
-            }
-        }
-    }
-
-    pub async fn forced_gc_until(&self, target_bytes: u64) -> NdnResult<u64> {
-        let report = self.gc_round(target_bytes).await?;
-        if report.freed_bytes >= target_bytes {
-            Ok(report.freed_bytes)
-        } else {
-            Err(NdnError::IoError(format!(
-                "ENOSPC: freed {} bytes but needed {}; no class-0 owned bytes left to evict",
-                report.freed_bytes, target_bytes
-            )))
-        }
-    }
-
-    pub async fn await_cascade_idle(&self) -> NdnResult<()> {
-        loop {
-            let count = self.db.outbox_count()?;
-            if count == 0 {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        self.db.refresh_access(ids, GC_GRACE_REFRESH_SECS)
     }
 
     pub async fn debug_dump_expand_state(&self, obj_id: &ObjId) -> NdnResult<ExpandDebug> {
@@ -736,7 +629,7 @@ impl NamedStore {
     // Internal Helpers
     // ================================================================
 
-    fn ensure_writable(&self) -> NdnResult<()> {
+    pub(crate) fn ensure_writable(&self) -> NdnResult<()> {
         if self.read_only {
             Err(NdnError::PermissionDenied(
                 "named store is read-only".to_string(),
@@ -804,13 +697,6 @@ impl NamedStore {
 
 /// 向后兼容的类型别名。
 pub type NamedLocalStore = NamedStore;
-
-fn current_unix_ts() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
 
 #[cfg(test)]
 mod tests {

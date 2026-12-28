@@ -479,11 +479,8 @@ async fn chk_05_same_as_state_shape() {
         .await
         .unwrap();
 
-    // 2. 构造一个 "大 chunk"：只要与 chunklist 有匹配的 hash 就行；直接拿
-    //    chunklist 的 qcid 作为 chunk_id 即可 —— `add_chunk_by_same_as` 要求 qcid 一致。
-    let big_chunk_id = inner_cid.clone();
-    // same_as 要求 big_chunk_size >= chunklist.total_size。
-    srv.store_mgr.remove_chunk(&big_chunk_id).await.unwrap();
+    // 2. "大 chunk" 的内容与列表相同，但 ID 要不同于列表里的 chunk，否则成环。
+    let big_chunk_id = ChunkId::from_mix_hash_result(inner.len() as u64, &[7; 32], ndn_lib::ChunkType::Mix256);
     client
         .add_chunk_by_same_as(&big_chunk_id, inner.len() as u64, &chunk_list_id)
         .await
@@ -1031,6 +1028,19 @@ async fn auth_02_restricted_enabled_allows_outbox_count() {
     let n = client.outbox_count().await.unwrap();
     // 新建的 store 里，outbox 通常是 0（但不必死锁定，只要不报 403 即可）。
     let _ = n;
+}
+
+/// 回收被推迟时，客户端拿到的是可重试的 NotReady，而不是空间不足。
+#[tokio::test]
+async fn auth_02_deferred_forced_gc_is_reported_as_not_ready() {
+    let srv = TestServer::start(true).await;
+    let client = srv.client();
+    srv.store_mgr.pause_eviction("test");
+    let err = client.forced_gc_until(1).await.unwrap_err();
+    assert!(matches!(err, NdnError::NotReady(_)), "got {err}");
+    srv.store_mgr.resume_eviction("test");
+    let err = client.forced_gc_until(1).await.unwrap_err();
+    assert!(!matches!(err, NdnError::NotReady(_)), "got {err}");
 }
 
 // ==================== E2E: 端到端 ====================

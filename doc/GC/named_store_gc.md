@@ -91,6 +91,13 @@ children 的保护通过 `edge_outbox` 在各自 home bucket 上逐步收敛。
 - **不需要 mark-sweep**，纯 refcount / edge-set 足以表达 reachability；
 - 如果未来引入“可变命名指针”，它不能作为 DAG 节点进入 `incoming_refs`，只能作为外部 root 存在。
 
+这个前提由写入时的两处检查保证，不靠调用方自觉：
+
+- **首次写入对象时校验 ID 与内容**，不符返回 `InvalidId`。校验认 JSON、JWT、ChunkList 和带内嵌子项的目录四种形式。用不匹配的 ID 可以写出 A → B → A，两个对象互相保活，再也回收不掉。
+- **写入 `SameAs` 映射时检查是否成环**。大 chunk 的 ID 来自字节，和它指向的 ChunkList 的 ID 没有推导关系，内容寻址管不到这条边（§11.2）。
+
+校验只管新写入。更早写进来的非法环不会误删数据，但环内对象收不回来。
+
 ### 2.2 本地只看四类事实
 
 在任意 bucket 上，决定一个对象本地状态的只有四类事实：
@@ -100,7 +107,9 @@ children 的保护通过 `edge_outbox` 在各自 home bucket 上逐步收敛。
 3. `incoming_refs` 是否非空；
 4. `state` / `children_expanded` / `owned_bytes` 这类本地物化列。
 
-GC、`apply_edge`、`put_object`、迁移与恢复都只依赖这些本地事实；不在 GC 时做跨 bucket 查询，也不在运行期问 `fs_meta`。
+`apply_edge`、`put_object`、迁移与恢复都只依赖这些本地事实，也不在运行期问 `fs_meta`。
+
+回收是例外：子对象的入边在自己的 bucket，还没送到的那条消息在父对象的 bucket。只看本地分不清“没人引用”和“引用还在路上”，所以同一台机器上的回收要同时看它管理的所有 bucket（§7.2）。
 
 ### 2.3 `children_expanded` 的本地判定
 
@@ -557,13 +566,29 @@ Case B（先 cascade，后加 Skeleton）下的追溯 tear-down 并非 O(1)。�
 
 #### 5.8.1 `reconcile_expand_state` 对常规乱序是幂等的
 
-在**同一 epoch 内**的正常乱序、重放、重试场景，新模型天然正确：
+多父共享 DAG、Skeleton 新增/移除、shadow→present 补展开，都由 `reconcile_expand_state` 的 `want/have` 收敛到正确值，不依赖历史。
 
-- `apply_edge(add)` 与 `apply_edge(remove)` 都是对 `incoming_refs(referee, referrer)` 这一个主键行的 upsert / delete，天然幂等；
-- 最终状态只由"当前 `incoming_refs` 行集 + 当前 pins + 当前 fs_anchors"决定，不依赖消息到达顺序；
-- 多父共享 DAG、Skeleton 新增/移除、shadow→present 补展开，全都通过 `reconcile_expand_state` 的 `want/have` 收敛到正确值。
+`apply_edge` 本身**不是**与顺序无关的。`(referee, referrer)` 是同一个主键，迟到的一条会覆盖更新的一条，同一 epoch 内也会发生：
 
-单 epoch 内不存在"过期消息复活"——源 bucket 在发出 remove 之前必定先发出过 add，两条消息都只针对同一 `(referee, referrer)` 键，`reconcile_expand_state` 读到的始终是最新的行集。
+```
+pin → add 送达 → unpin → remove 投递失败，退避
+重新 pin → 新的 add 送达 → 旧的 remove 重试成功
+结果：根还在 class 2，子对象却退到 class 0
+```
+
+两个投递方并发时，一方拿着旧消息晚一步应用，不需要失败也会得到同样结果。
+
+所以投递不按消息里写的 `add` / `remove` 执行，而是**看父对象此刻的状态**（`gc_host.rs` 的 `sync_edge`）：
+
+1. 对管理的所有 bucket 一起开 IMMEDIATE 写事务，次序固定（按库文件路径），不会互相死锁；
+2. 父对象是 `present`、`children_expanded = 1`，且内容里确实有这个子对象 → 写入入边；否则删除入边；
+3. 全部提交之后，才删掉 outbox 行。
+
+消息只说明“这条边要重新看一眼”，迟到、重复、重启重放、两个投递方并发都得到同一个结果。`edge_outbox` 和 `incoming_refs` 没有加版本列，落盘格式不变。
+
+投递还有一条次序：任何 bucket 里还有没送到的 `add` 时，这一轮只送 `add`，不送 `remove`。换绑时新引用先生效，旧引用后撤销。
+
+`POST /_gc/edge` 仍按消息内容直接应用，只适合父对象不在本机、看不到它状态的情况。跨节点投递启用之前，要按[多节点草案 §6.2](../named_store_multi_node.md#62-引用消息要带版本) 补上版本过滤。
 
 #### 5.8.2 跨 epoch 迁移是本修订版不直接处理的问题
 
@@ -680,6 +705,11 @@ fn flush():
     db.batch_update_last_access_with_max(dirty);
 ```
 
+**24 小时保护期**（`GC_GRACE_SECS`）：对象和 chunk 在最后一次写入或读取后 24 小时内不回收。写入方先写内容，再绑定根，中间这段时间内容没有任何持有者。
+
+- 查询是否存在（`is_object_exist`、`is_object_stored`、`have_chunk`）、重复写入已有内容，也算一次访问。调用方据此决定不重新上传，内容就不能在绑定之前消失。
+- 查询只在上次记录超过 12 小时后才写库，读路径不会每次都带一次写。
+
 ### 6.3 LRU 只对 `owned_bytes > 0` 的 class 0 生效
 
 ```sql
@@ -714,58 +744,43 @@ used_class2 = SUM(owned_bytes WHERE eviction_class=2 AND state='present')
 
 `logical_size` 不进入水位判断。
 
-### 7.2 `gc_round`
+### 7.2 回收：`evict_unprotected`
+
+实现：`NamedDataMgr::evict_unprotected(grace, target_bytes)`。后台轮、管理员手动清理和 `forced_gc_until` 都走这一个入口，保护条件相同。
 
 ```rust
-async fn gc_round(target_bytes):
-    freed = 0
-    loop:
-        candidates = db.list_lru_candidates(class=0, state='present', owned_bytes>0)
-        if candidates.is_empty(): break
+async fn evict_unprotected(grace, target_bytes) -> GcReport:
+    if 这个实例还没有核对过引用: repair_references()?          // §10.3，失败则不回收
 
-        for (obj_id, owned_bytes) in candidates:
-            if providers.any(|p| p.is_rooted(obj_id).unwrap_or(true)):
-                continue
+    for bucket in buckets:
+        loop:
+            if eviction_paused(): return deferred             // 见下
+            objects = bucket.list_gc_candidates(100, grace)   // 事务外只读
+            chunks  = bucket.list_chunk_gc_candidates(100, grace)
 
-            txn.begin()
-                if db.has_active_pin(obj_id)
-                    || db.has_incoming(obj_id)
-                    || db.fs_anchor_count(obj_id) > 0:
-                    recompute_eviction_class(obj_id, txn)
-                    txn.rollback_continue()
-                    continue
-
-                db.delete_row(obj_id)
-            txn.commit()
-
-            delete_blob_file(obj_id)
-            freed += owned_bytes
-            if freed >= target_bytes: return freed
+            lock_all_buckets:                                  // 一起开 IMMEDIATE 写事务
+                if 任一 bucket 有未送达的 add:
+                    先投递再重试；仍有则 return deferred
+                for x in objects + chunks:
+                    if class 0 且过了保护期（事务内重查）: 删行
+            提交后再删 chunk 文件
+            target_bytes == 0 → 每个 bucket 只做一批；否则做到腾够为止
 ```
 
-说明：
+**还有 `add` 没送到就不回收。** 根的 pin 提交时，它的子对象可能一条入边都没有；子对象收到入边之前不会展开，更下层此时不在任何队列里。所以只跳过队列里提到的那几个对象不够，整棵子树都要保住，而它的范围这时还不知道。首次投递之前、等待重试、单轮投递达到上限、投递结束到回收之间又提交了新 pin，都是这一种情况。
 
-- class 0 且 `owned_bytes > 0` 的 present 行，可以直接删 row，再删 blob；
-- 不需要转 shadow，因为 class 0 的定义已经保证它不承担任何当前有效的 cascade 责任；
-- 如果扫描到过期 class（物化列漂移），事务内 double-check 会把它修正回来。
+检查和删除在同一组写事务里，中间不会再插进新的 pin。
 
-**chunk 字节**（实现：`NamedStore::gc_chunks`，`gc_round` 在对象一轮之后执行）：chunk 的 `owned_bytes` 在 `chunk_items`，
-`objects` 里最多只有它的 shadow 行，所以 chunk 单独扫描。`chunk_items.eviction_class` 不物化，候选条件在查询里直接算：
+推迟时返回 `GcReport.deferred = true`，不是错误，下一轮再来。调用方不能把“这一轮回收了 0 个”当成已经清完。
 
-```sql
-SELECT chunk_id, owned_bytes FROM chunk_items c
-WHERE state = 'present' AND owned_bytes > 0
-  AND MAX(create_time, update_time, last_access_time) < now - CHUNK_GC_GRACE_SECS
-  AND NOT EXISTS (active pin on c.chunk_id)
-  AND NOT EXISTS (incoming_refs WHERE referee = c.chunk_id)
-  AND fs_anchor_count(c.chunk_id) = 0
-ORDER BY MAX(create_time, last_access_time)
-```
+**暂停回收**：`pause_eviction(owner)` / `resume_eviction(owner)`。上层还没有把自己持有的对象登记进来时用它，例如 `fs_meta` 启动对账（见 [ndm_gc.md §12](ndm_gc.md#12-崩溃恢复)）。只在本进程内有效。
 
-- `CHUNK_GC_GRACE_SECS = 24h`：上传先落 chunk、后登记/绑定根对象，最后一次写入或读取后 24 小时内不回收没有保留的 chunk
-  （与 NDM 上传的 `ndm-hold` 24h Lease 对齐）。`flush_lru` 同时刷新 `chunk_items.last_access_time`。
-- 删除时事务内再查一次 pin / incoming / anchor，删掉 `chunk_items` 行与它的 shadow 行，再删 backend 里的字节；
-  `SameAs` / `LocalLink` 的 `owned_bytes = 0`，不会被回收（LocalLink 的文件不属于 store）。
+其他：
+
+- class 0 的 present 行可以直接删，不用转 shadow：class 0 不承担任何有效的 cascade。候选查询之后状态变了，事务内重查会跳过并修正 class。
+- chunk 的 `owned_bytes` 记在 `chunk_items`，`objects` 里最多有它的 shadow 行，所以单独列候选。`chunk_items.eviction_class` 不物化，由查询直接算出。
+- `SameAs` 行也是候选，`owned_bytes` 为 0，删的只是映射。
+- `LocalLink` 不回收：文件不属于 store。
 
 ### 7.3 metadata sweep（低优先级）
 
@@ -780,11 +795,12 @@ ORDER BY MAX(create_time, last_access_time)
 
 ```rust
 async fn forced_gc_until(target_bytes):
-    freed = gc_round(target_bytes)
-    if freed >= target_bytes:
-        return Ok(freed)
-
-    Err(OutOfSpace("no class-0 owned bytes left to evict"))
+    if target_bytes == 0: return Ok(0)
+    maintenance_round(evict = false)            // 先投递、清理到期 pin
+    report = evict_unprotected(24h, target_bytes)
+    if report.freed_bytes >= target_bytes: return Ok(report.freed_bytes)
+    if report.deferred: return Err(NotReady)    // 引用还在路上，稍后再试
+    Err(ENOSPC)                                 // class 0 里没有可以腾的了
 ```
 
 class 1 / 2 一律不动。
@@ -827,7 +843,7 @@ class 1 / 2 一律不动。
 因为展开/撤回都是 outbox 驱动的，系统对外只能保证“**最终收敛**”。
 因此建议至少提供：
 
-- `await_cascade_idle()`：等待当前节点 / 全局 outbox 排空；
+- `await_cascade_idle()`：等待当前节点 / 全局 outbox 排空。代码里没有单独的阻塞接口，本文提到它的地方都是指轮询 `NamedDataMgr::outbox_count()` 直到为 0；
 - `debug_dump_expand_state(obj_id)`：查看 `eviction_class`、`children_expanded`、`incoming_refs count`、`fs_anchor_count`。
 
 ---
@@ -869,6 +885,8 @@ GC 候选扫描和删除之间，可能并发出现：
 
 命中任一项就取消这次回收，并重算 class。
 
+只查这三项还不够：新的引用可能已经提交，只是消息还在父对象的 bucket 里。所以同一组事务还要确认所有 bucket 都没有未送达的 `add`（§7.2）。
+
 ### 10.2 文件与 DB 的顺序
 
 - 写入：先写 tmp / rename 成 final，再写 DB，最后 commit；
@@ -879,15 +897,16 @@ GC 候选扫描和删除之间，可能并发出现：
 
 ### 10.3 `incoming_refs` / `children_expanded` 重建
 
-重建流程：
+实现：`repair_references()`。每个 `NamedDataMgr` 实例在首次回收之前做一次，更换布局或注册新 bucket 后重做。失败时返回错误，不回收。它同时是旧库的修复步骤：旧版本会被迟到的 `remove` 删掉入边，也不展开 `SameAs`，这两种缺口不会自己恢复。
 
-1. 清空 `incoming_refs`；
-2. 把所有对象 / chunk 的 `children_expanded` 置 0；
-3. 清空旧 `edge_outbox`；
-4. 遍历所有 `pins where scope='recursive'` 的 root，与 `SELECT DISTINCT obj_id FROM fs_anchors` 的 root；
-5. 对每个 root 调一次本地 `reconcile_expand_state(root)` 或直接 enqueue 第一层 add。
+做法是**就地核对，不先清空**：
 
-之后让 outbox sender 自然展开。因为 `Skeleton` 的效果已经包含在 `should_expand()` 里，重建时不需要单独剪枝 skeleton 子树。
+1. 分页走一遍可能需要展开的对象：有 pin、有 `fs_anchor`、有入边，或标记为已展开的。逐个重算 `fs_anchor_count`、`eviction_class` 和 `children_expanded`，把它每个子对象的入边同步成当前状态。子对象因此需要展开的，会产生新的 outbox 消息，由后面的投递走完；
+2. 再分页走一遍 `incoming_refs`，删掉父对象已经不持有的边。
+
+第 1 步只增加保护，第 2 步才减少，任何时候中断都不会少一条应有的入边，重来一遍即可。每一页是一组短事务，期间其他读写照常。先清空再重建的话，中断点上整个库都没有保护，必须另外记一个“重建中”的状态挡住所有回收方，包括别的进程。
+
+已经损坏的库里，如果子对象在升级前就被删掉了，核对补不回内容，只会留下 shadow 占位。
 
 ### 10.4 `fs_anchor_count` 重建
 
@@ -945,7 +964,13 @@ pub async fn add_chunk_by_same_as(
 3. 流式 hash 校验拼接内容的 ChunkId 等于 `big_chunk_id`；
 4. 写入一行 `state='present'`、`logical_size=big_chunk_size`、`owned_bytes=0`、`ChunkStoreState::SameAs(chunk_list_id)`。
 
-`parse_obj_refs(big_chunk)` 在 `SameAs` 分支返回 `[chunk_list_id]`，因此如果这个 big chunk 被 anchored，它的引用链仍会自然 cascade 到 `ChunkList` 与 sub-chunks。
+`SameAs` chunk 的子对象就是 `chunk_list_id`。映射记在 `chunk_items`，对象内容记在 `objects`，展开判断两边都看，所以这个 big chunk 被 pin 或被引用时，保护会经过 `ChunkList` 传到 sub-chunks：
+
+- 先写映射后 pin、先 pin 后写映射，结果相同；
+- 替换映射时，先发新列表的 `add`，再发旧列表的 `remove`；
+- 映射到自己会经过的列表返回 `InvalidData`；列表里嵌套的列表还没写入时返回 `NotFound`，因为这时查不出有没有环。
+
+第 2、3 步由调用方保证，`NamedDataMgr::add_chunk_by_same_as` 只校验列表已存在且不成环。
 
 ---
 
@@ -969,14 +994,6 @@ pub async fn apply_edge(&self, msg: EdgeMsg) -> NdnResult<()>;
 
 pub fn touch(&self, obj_id: &ObjId);
 
-pub async fn run_background_gc(&self) -> NdnResult<GcReport>;
-pub async fn forced_gc_until(&self, target_bytes: u64) -> NdnResult<u64>;
-
-pub async fn add_chunk_by_same_as(&self,
-                                  big_chunk_id: &ChunkId,
-                                  chunk_list_id: &ObjId) -> NdnResult<()>;
-
-pub async fn await_cascade_idle(&self) -> NdnResult<()>;
 pub async fn debug_dump_expand_state(&self, obj_id: &ObjId) -> NdnResult<ExpandDebug>;
 
 // Per-anchor completeness，P0 只回答 root 级（见 §5.9）
@@ -985,6 +1002,27 @@ pub async fn anchor_state(&self, obj_id: &ObjId, owner: &str)
 pub async fn fs_anchor_state(&self, obj_id: &ObjId,
                              inode_id: u64, field_tag: u32)
     -> NdnResult<CascadeStateP0>;
+```
+
+投递、回收、`SameAs` 映射和引用核对要同时看所有 bucket，只在 `NamedDataMgr` 上提供：
+
+```rust
+/// 刷 LRU、清到期 pin、投递；evict = true 时再回收一批
+pub async fn maintenance_round(&self, evict: bool) -> NdnResult<MaintenanceReport>;
+pub async fn evict_unprotected(&self, grace: Duration, target_bytes: u64) -> NdnResult<GcReport>;
+pub async fn forced_gc_until(&self, target_bytes: u64) -> NdnResult<u64>;
+pub fn pause_eviction(&self, owner: &str);
+pub fn resume_eviction(&self, owner: &str);
+
+pub async fn add_chunk_by_same_as(&self, big_chunk_id: &ChunkId, big_chunk_size: u64,
+                                  chunk_list_id: &ObjId) -> NdnResult<()>;
+pub async fn outbox_count(&self) -> NdnResult<u64>;
+
+// 批量登记，已登记的不重复写
+pub async fn fs_acquire_many(&self, anchors: &[FsAnchor]) -> NdnResult<()>;
+pub async fn fs_release_many(&self, anchors: &[FsAnchor]) -> NdnResult<()>;
+pub async fn list_fs_anchors(&self, tags: RangeInclusive<u32>,
+                             after: Option<&FsAnchor>, limit: usize) -> NdnResult<Vec<FsAnchor>>;
 ```
 
 ### 12.2 store_db 内部新增
@@ -1026,10 +1064,10 @@ fn promote_anchor_cascade_state_on_present(
 4. `logical_size` 只表达逻辑内容大小；水位与 GC 永远只看 `owned_bytes`。
 5. `incoming_refs(referee, referrer)` 主键唯一，幂等。
 6. `fs_anchors(obj_id, inode_id, field_tag)` 主键唯一，幂等。
-7. 引用图天然是 DAG。
+7. 引用图是 DAG，由写入时的 ID 校验和 `SameAs` 成环检查保证（§2.1）。
 8. `fs_anchor_count(X) == COUNT(*) FROM fs_anchors WHERE obj_id == X`。
 9. `eviction_class` 始终等于 `pins ∪ incoming_refs ∪ fs_anchors` 的物化结果。
-10. **强制 GC 永不淘汰 `eviction_class >= 1` 的对象。**
+10. **强制 GC 永不淘汰 `eviction_class >= 1` 的对象；任一 bucket 有未送达的 `add` 时不回收任何对象。**
 11. `children_expanded(X) == 1` 只可能发生在 `state='present'` 的对象上。
 12. `children_expanded(X) == 1` 蕴含：最近一次对 X 跑 `reconcile_expand_state` 时，`should_expand(X)` 为真。
 13. `children_expanded(X) == 0` 且 `should_expand(X)==true` 时，系统最终会把它收敛到 1；反之亦然。
@@ -1071,6 +1109,6 @@ fn promote_anchor_cascade_state_on_present(
 - **`evicted` / `NEED_PULL` 显式“只删物理副本、不删逻辑身份”模型**。这会改写 base state machine，应单独作为 P2 设计；
 - mark-sweep / tracing；
 - 让普通 `put` 写 `incoming_refs`；
-- 在 GC 时做跨 bucket 查询；
+- 在 GC 时做跨**节点**查询。同一台机器上的 bucket 已经一起看了（§7.2），跨节点的规则见[多节点草案 §6.3](../named_store_multi_node.md#63-不能在引用消息到达之前回收)；
 - 让 `fs_meta` 走 `RootProvider` 运行期回调；
 - 让 `Skeleton` 退回“只拦未来、不自动恢复”的弱语义。
