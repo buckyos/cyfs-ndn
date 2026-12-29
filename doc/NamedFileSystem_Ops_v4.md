@@ -1,7 +1,7 @@
 # NamedFileSystem 关键操作与实现流程（v4 / Ops）
 
 > 版本：v4 草案。附录 C 的 15 项定案经 owner 确认后取代 [v3](NamedFileSystem_Ops_v3.md)，确认前 v3 仍是现行版本。
-> 日期：2026-12-27
+> 初稿 2026-12-27 · 2026-12-28 补充对象路径和按需求值的约束
 > 定位：以**关键操作**为单位，用伪代码规定文件服务内部（fs_meta、NamedFileMgr、fs_buffer）每个操作的流程。正文全部是设计目标。
 >
 > 与其它文档的关系：
@@ -23,10 +23,12 @@
 ### 0.1 三平面
 
 - **路径平面（fs_meta）**：可变命名空间。`nodes`（inode）与 `dentries`（目录项），强一致。
-- **对象平面（named_store）**：不可变内容寻址存储。FileObject、DirObject、ChunkList、Chunk，`ObjId = sha256(canonical-json)`。
+- **对象平面（named_store）** 存放不可变内容。ObjId 包含类型，按 FileObject、DirObject、ChunkList、Chunk 各自的命名规则核验。
 - **缓冲平面（fs_buffer）**：写入中文件的可变数据（基线块列表加差量），物化后回收。
 
 路径解析的产物只有三种：**inode 引用**（可变，可进状态机）、**ObjId + inner_path**（已提交、只读，剩余路径在对象平面继续解析）、**符号链接目标**（一个路径字符串）。
+
+按[《NamedObject 寻址与惰性求值模型》](NamedObject_Addressing_and_Lazy_Evaluation_v1.md)，`ObjId + inner_path` 是已固定起点的地址。拼接剩余段无需取对象。末端是否存在、末端 ID、属性和文件字节由不同的操作求出。该地址本身不登记持有，也不增加访问权限。
 
 ### 0.2 核心记录
 
@@ -187,10 +189,11 @@ open_file_writer 遇到“状态是 Working 但租约已过期”的文件，按
    - 读取或解析失败 → IoError
    - children 中无此名 → Missing
    - 命中 → Obj(child_obj_id)。
-     子项以内嵌对象体出现时，先把它 put 进 Store（幂等），put 失败 → IoError。
+     内嵌子项按旧规则求 ID，可在本次求值中复用已核验的正文。
+     如果要单独交出该 ID 供后续按 ID 读取，先幂等 put 并按 §8 保护，失败 → IoError。
 ```
 
-查 base 要读对象，只能在事务外调用。把子对象以 ObjId 的形式交出去的一方，负责保证它能按 ID 取到。
+查 base 要读对象，只能在事务外调用。若仅在内部复用内嵌正文，须保留从受保护父对象取回它的依据。当前接口只传递裸 ID 的地方仍须先存妥子对象。采用[分页方案](NamedObject_Container_Paging_v1.md)时，upper 命中或墓碑可直接结束。只有查 base 才需要对应的页，缺失返回 `NeedPull(page_id)`。
 
 ### 2.2 resolve_path(path, follow_last)
 
@@ -225,16 +228,18 @@ open_file_writer 遇到“状态是 Working 但租约已过期”的文件，按
 - 命令提交后，全局失效序号加一，再按登记的边 `(parent, name)` 失效终端缓存和前缀缓存。
 - 解析过程跨越了一次提交（序号变了）就不回填，避免提交前读到的旧结果在失效之后写回去。
 - 缓存只加速 plan。提交时复核的是数据库里的事实（§1.2），过期缓存最多导致一次 `CONFLICT` 重试，不会导致错误提交。
-- 可变路径的缓存与不可变对象的解析缓存分开。后者按 obj_id 存放，只按容量淘汰。
+- 可变路径的缓存与不可变对象的解析缓存分开。已核验对象按完整 ObjId 缓存，路径结果还要绑定选择规则和剩余段。拉取后继续回答当前路径时，若未保留同一读视图，须复核依赖的绑定和代次，变化则重新解析。已经固定的不可变引用仍在原根续读。
 
 ### 2.3 resolve_final 与 stat
+
+这里的 `inner_path` 全部是目录名字。`photo` 是文件时，DFS 的 `photo/content` 返回 `NOT_DIR`。读取 FileObject 的 `content` 是对象操作。`0`、`01`、`body`、`name` 都按完整名字查询。
 
 ```
 resolve_final(path, follow_last) —— stat、open_reader、get_object_by_path、list、complete_version 共用
 1. r = resolve_path(path, follow_last)。
 2. r 是 Obj{obj_id, inner_path} 且 inner_path 非空 → 在对象平面逐段下钻:
    中间对象不在本地 → NEED_PULL；中间不是目录 → NOT_DIR；名字不存在 → NOT_FOUND。
-   返回末端 Obj{obj_id} 和它的类型。
+   到末端绑定即返回 Obj{obj_id} 和类型，不预读其正文和后代。
 3. 其余原样返回。
 
 stat(path, no_follow = false) → PathStat
@@ -253,6 +258,8 @@ stat(path, no_follow = false) → PathStat
 ```
 
 `obj_id` 字段只在它确切表示当前内容时才填。写入中的文件和有未发布变更的目录没有这样的 ID，返回旧的 base_obj_id 会让调用方把旧版本当成当前版本。
+
+`stat` 按需读取末端头来确定属性。`get_object_by_path` 取同一末端对象。`list` 枚举该目录的直接成员。`open_reader` 再沿文件的内容引用取字节。若父目录已证明文件名对应 F 而 F 暂缺，末端 ID 已知，请求大小的 `stat` 仍须返回 `NEED_PULL(F)`。
 
 ---
 
@@ -455,6 +462,7 @@ dir 是路径（跟随链接）或 inode 引用。cursor 为空表示从头开�
 - **合并只做一次**，在本操作里。Mgr 直接转发结果，不再拿 base 补名字。
 - 按名字排序的游标在并发变更下稳定：列举期间没动过的条目不会重复也不会漏掉，期间新增或删除的条目可能出现也可能不出现，由 `revision_changed` 告知调用方。
 - 不可变 DirObject 的解析结果按 obj_id 缓存，有容量上限。目录对象是单体 JSON，每页的成本仍与 base 的条目数有关（附录 A 第 1 项）。
+- 分页扩展中，合并器只在下一候选区间可能影响结果时取页。只列名字与成员 ID 可以停在目录页。请求子项属性时按需批取，缺少必要页时不能声称列举已经结束。
 
 ---
 
@@ -610,11 +618,13 @@ post-commit:
      句柄存活期间对该对象加会话保护（§8.1）。
    - Working / Cooling → 读 buffer 最后一次完整 checkpoint 的那一代，句柄持有这一代的引用。
      还没有任何 checkpoint 时: 有 base 读 base，否则长度为 0。
-3. 支持按位置读（read_at、range），成本与请求的区间成正比。
+3. 支持按位置读（read_at、range）。按需读取定位和验证所需的索引与块。索引可用时只打开相交块，验证可能需要完整块。
 4. 对象或块不在本地 → NEED_PULL(obj_id)。是否自动拉取由 ReadOptions.auto_pull 决定，拉取在事务外进行。
 ```
 
 句柄打开之后，它的长度和内容不再变化。后续的 flush、截断、改名、删除、物化都不影响它，同一个句柄不会读出两个版本拼成的内容。
+
+文件对象 F、它的 `content` 所指的 Chunk 或 ChunkList C、以及尚未物化的 checkpoint 代次分别记录。`stat.obj_id` 对已命名文件报告 F。即使底层 Reader 返回 C，也不能把它当作 F。未物化的代次只由句柄引用。
 
 ### 5.6 可见性
 
@@ -652,6 +662,8 @@ t = resolve_final(path, follow_last = true)
 ```
 
 ### 6.2 publish_dir(path) → DirObjectId
+
+本节保留 v4 的完整发布流程。按需读取可以只求一条路径，发布则要确定全部可见绑定及统计。复用已核验子树、分批合并至内部基线 W 和有条件地切换完整根 P 见[分页稿 §6](NamedObject_Container_Paging_v1.md#6-接入-namedfilesystem)。该扩展涉及 I7 和回收条件，单独评审。
 
 ```
 自底向上逐个目录执行，每个目录各走下面三个阶段，各用一个短事务。
@@ -839,7 +851,7 @@ NFSP §8 的错误表在此之上增加会话、权限、策略和扩展类的�
 
 ## 附录 A：未决问题（超出单个操作）
 
-1. **DirObject 是单体 JSON。** 一次 base 查找或一页列举都要加载并解析整个目录对象。§2.1、§4、§6.2 的成本因此与 base 的条目数有关。需要可按范围读取的目录编码（见《Reviews/对象大容器需求草案.md》）。定案前建议给 base 目录规模写一个上限。
+1. **DirObject 是单体 JSON。** 一次 base 查找或一页列举都要加载并解析整个目录对象。§2.1、§4、§6.2 的成本因此与 base 的条目数有关。需要可按范围读取的目录编码，见[大容器需求](Reviews/对象大容器需求草案.md)和[NamedObject 容器分页设计 v1（评审稿）](NamedObject_Container_Paging_v1.md)。定案前建议给 base 目录规模写一个上限。
 2. **符号链接在对象平面的表达。** 定案前，一个链接会让它所在的目录以及全部祖先都无法发布、复制和做快照。向用户开放链接之前必须解决。
 3. **fs_meta 换成复制日志。** 本文的命令模型（§1.1）为此准备，对象读取和 buffer 操作都已移出提交路径。请求 ID 去重、提交位置回执和按操作选择读一致性见 E2E 设计稿 §2 与长期目标 L1。
 4. **暂存写。** 网络上传需要服务端缓冲、提交时才绑定名字的形态。可能的做法是不挂目录项的 file inode 加过期回收，NFSP 需要时再定。

@@ -587,6 +587,8 @@ cyfs-chunk-size: $full_chunk_size
 
 ### inner_path 的使用规范
 
+[NamedObject 寻址与惰性求值模型（评审稿）](../NamedObject_Addressing_and_Lazy_Evaluation_v1.md)把固定根和 `inner_path` 视为可传递的地址。下文规定 URL 的分段和终端返回规则。解释目录成员时按完整名字选择，例如 `0`、`01` 和 `body`。只有当前值为数组或有序列表且类型支持下标时，才按下标解释。容器的内部存储页不占路径段。
+
 1. `inner_path` 用于在 `NamedObject` 内部做字段寻址，其语义与 JSON Path 的“按字段逐层取值”一致。**单个 `"/@/<step>"` 段内部，`<step>` 可以是多级字段路径**（由 `/` 分隔），会被整体视为一次 JSON Path 操作，结果允许是任意 JSON 值（对象、数组、标量）。
 2. URL 层使用字面量 `"/@/"` 作为分隔符；每出现一次，就表示“结束当前 JSON Path 步骤，并在其结果之上开启下一层 `inner_path`”。
 3. `http://$zone_id/all_images/@/readme/@/content` 应理解为两步：
@@ -630,7 +632,7 @@ cyfs-chunk-size: $full_chunk_size
 
 在这个例子里，两种写法的最终返回内容通常相同。它们真正的区别主要体现在**验证链的表达方式**上：
 
-- 写成 `/root/@/a/b` 时，客户端逻辑上只看到“一个段”，服务端未必需要把 `X` 单独列为一个明确的中间 parent。
+- 写成 `/root/@/a/b` 时，客户端看到一个段。即使 `X` 没有单列为 parent，也要能从已验证的缓存、额外取回的对象或完整证明里复核这一跳。
 - 写成 `/root/@/a/@/b` 时，`X` 是显式的段边界对象，服务端更容易把它单独体现在 `cyfs-parents-N` 链里，验证路径也更清晰。
 
 因此，二者不是语义上互相矛盾的两种规则，而是“更紧凑的写法”和“更显式的对象边界写法”。  
@@ -640,21 +642,17 @@ cyfs-chunk-size: $full_chunk_size
 
 ### 得到 Raw Object JSON
 
-有时我们希望简单高效地得到某个对象的原始 JSON，而不需要任何额外 Header，也不需要服务端自动展开更多引用。可以使用 `resp=raw`：
+直接请求对象根时，`resp=raw` 可取对象的 JSON。带 `inner_path` 时，返回最后选中的值。假设目录中 `readme.md` 绑定到文件 ID `F`，那么可以分两步取值。
 
 ```text
-object_reader = open_object_by_url("http://$zone_id/allimages/@/readme.md?resp=raw")
+GET http://$zone_id/allimages/@/readme.md?resp=raw
+→ "F"   （示意，实际返回完整 ObjectId 字符串）
 
-返回：
-<http-header>
-没有任何附加头
-</http-header>
-<body>
-readme.md 的 FileObject JSON
-</body>
+GET http://$zone_id/ndn/$F?resp=raw
+→ readme.md 的 FileObject JSON
 ```
 
-这个模式适合客户端已经验证了 `http://$zone_id/allimages` 这个 `DirObject`，接下来只是批量遍历内部 child 对象的场景。
+两次响应都不附加 CYFS 验证头。已从受信目录独立得到 F 的客户端可以直接做第二次请求，并按 F 验证文件描述。对第一步中给出的 ID，要核对它是否与受信目录中的成员绑定一致。
 
 `resp=raw` 的规范：
 
@@ -826,6 +824,8 @@ concat(ChunkListB) == ChunkA
 注：本章内容目前还是实验性设计，尚未定稿。
 
 这里的 `key` 也可以理解成一层 `inner_path`。
+
+[NamedObject 容器分页设计](../NamedObject_Container_Paging_v1.md)给出了另一种可选的局部验证方式，使用根描述符和按 ID 命名的页。它与本节示意的 `leaf_index + siblings` 证明需要分别协商。点查只求 ID 时证据到成员绑定即止，取对象或读内容时继续验证后续关系。原始页会泄露其他成员，仅允许有相应读权的接收方取得。
 
 对于小容器，`key` 访问的可验证性与标准的 `NamedObject + inner_path` 一致：都是先拿到完整的父对象，再判断 `key` 指向的 child `ObjectId`。
 
@@ -1676,7 +1676,7 @@ http://$zone_id/$container_id/@/key/@/content
 3. 如果某一步的结果是 `ObjectId`，默认继续解引用，并把它当作下一步的当前对象。
 4. 如果某一步的结果不是 `ObjectId`，那么它必须是最后一步；此时该字段值就是响应结果。
 5. 对 Chunk URL 不能继续附加 `inner_path`，因为 Chunk 本身不是结构化对象。
-6. `?resp=raw` 用于请求“当前定位到的对象原始 JSON”，不自动附加辅助验证 Header，也不要求服务器继续做额外展开。
+6. `?resp=raw` 不附加辅助验证 Header。直接对象链接可取对象原始 JSON，带 `inner_path` 时保留最后选中的值，若为 ID 则停在该 ID。Chunk 仍按字节读取。
 
 典型例子：
 
@@ -1722,10 +1722,10 @@ get_object_by_url(any://$clientid/$listenerid/$objid)
 
 最小验证流程：
 
-1. 发起请求并获得 Body。
-2. 如果 URL 已经包含 `ObjectId`，则直接对 Body 重新计算 `ObjectId` 并校验。
-3. 如果 URL 是语义链接，则先验证 `cyfs-path-obj`，再根据其中的 `target` 对 Body 做校验。
-4. 如果响应还包含 `cyfs-parents-N` 或 `cyfs-inner-proof`，则继续验证 `inner_path` 链路。
+1. 确定预期根。直接链接使用 URL 的完整 ObjectId。语义链接先验证 `cyfs-path-obj` 和路径绑定，取其 `target`。
+2. 从该根重放请求的选择操作，按需使用已核验的对象、`cyfs-parents-N` 和协商支持的 `cyfs-inner-proof`。段内跨对象也要验证。
+3. 若返回目标对象，按末端 ID 和对象类型核验 Body。若只返回 ID 或 JSON 值，与上一步选出的值比较。直接取无后缀的根描述时才以根 ID 校验该描述。
+4. 必需的证据缺失时，在有权读取的范围内补取或报告未验证。仅有终端响应头不能证明它和 URL 根之间的关系。
 
 ### `open_reader_by_url` 流程
 
@@ -1739,8 +1739,8 @@ get_object_by_url(any://$clientid/$listenerid/$objid)
 因此它的核心流程通常是：
 
 1. 解析 URL，必要时解析语义路径和 `inner_path`。
-2. 根据 Header 验证最终 `cyfs-obj-id`。
-3. 如果 `cyfs-obj-id` 是 ChunkId，则直接打开 Reader。
+2. 以上述流程确定目标。若服务端默认展开 FileObject 的 `content`，也须验证这条关系，区分文件 ID 和内容 ID。按返回形式核对 `cyfs-obj-id`。
+3. 若为 Chunk，按 ChunkId 校验读取的内容。只取区间时需要相应证明，或补齐完整块后再验证。
 4. 如果 `cyfs-obj-id` 指向的是 `FileObject` 或 `ChunkList`，则继续按对象语义展开到最终 Reader。
 
 ### 标准对象参考

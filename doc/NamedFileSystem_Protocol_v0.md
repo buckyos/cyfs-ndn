@@ -201,16 +201,16 @@ Resolve(locator, opts) →
 URI 只是首次定位入口；若 DFS 中存在指向同一 View / Collection 的 reference Entry，
 从 DFS path resolve 必须返回同一个 LiveRef。
 
-**`Frozen` 是本协议最重要的返回值。** 拿到它的客户端获得如下授权：
+**`Frozen` 固定对象寻址的起点。** 参见[NamedObject 寻址与惰性求值模型](NamedObject_Addressing_and_Lazy_Evaluation_v1.md)。`obj_ref` 的根与可选的 `inner_path` 合起来表示一个地址，同一后缀只消费一次。仅有地址时不能推断末端存在。响应中如声明末端的 `kind`、`attrs` 或 `obj_id`，服务端必须已求到相应的结果，不能拿外层目录的属性填充。
 
-- 该 `obj_id` 指向的子树**永不改变**，可以按 `Cache-Control: immutable` 缓存到天荒地老；
+- 固定根所承诺的内容永不改变，可按内容 ID 复用已验证的缓存。授权有效期、保活期限和可用性分别判断。
 - 可以从**任何来源**（CDN、邻居设备、另一个 Zone、本地缓存）拉取，用 mtree path proof
   与容器 key proof 本地验证（见 [基于mtree的chunkid.md](./Reviews/基于mtree的chunkid.md)、
   [对象大容器需求草案.md](./Reviews/对象大容器需求草案.md)）；
-- 子树内部的后续解析**不需要再联系元数据服务**（`inner_path` 在对象平面自行展开）。
+- 在授权范围内，子树内部的后续解析可以在对象平面完成。若主体只有部分成员的访问权，不得直接下发整个未过滤目录、暴露其他成员的原始页或内部工作根。
 
-这相当于"子树级 delegation，且无需 recall"——NFSv4 的 delegation 只能委托单文件且必须可召回。
-对 File Browser 的直接收益：浏览已发布/已快照的目录树时，除首次 resolve 外零元数据请求。
+只读引用允许客户端把后续路径交给对象服务按需求值。若只获得对特定成员的授权，由服务端在授权范围内继续解析。
+File Browser 浏览完整获授权的冻结目录时，首次 resolve 以后无需反复请求元数据服务。
 
 **`NeedPull` 必须与 `NotFound` 区分**（Ops_v3 I6）。返回给客户端而非在服务端阻塞拉取，使得：
 客户端自己可以成为数据源；File Browser 可以显示"离线/需拉取"的第三态而不是假装文件不存在；
@@ -584,7 +584,7 @@ NFSP 必须定死：**默认跟随（`sym_limit=40`），`follow_symlink:false` 
 - `list` 接受任何 `capabilities.list=true` 的 Ref。Dir、View、Collection、Group 的分页信封一致，
   差异只体现在 Node kind、capabilities、binding 与 Entry context；客户端不得为它们维护三套分页协议。
 - **只有 Depth:1**。不提供 WebDAV `Depth: infinity` 那种递归列举——它在大目录上是 DoS。
-  需要整棵子树时用 `get_tree`（仅对 Frozen 子树可用，因为它本质是读一个不可变对象）。
+  需要整棵子树时用 `get_tree`。该操作仅对 Frozen 子树可用，可能需要显式遍历多个目录和存储页。
 - **revision 是 opaque 相等性令牌**。Dir 可以内部映射到 `dir.rev`，View / Collection 可以映射到
   generation；客户端只能比较相等，不得跨 kind 或跨进程生命周期比较大小。
 - **游标必须在并发变更下稳定**。`cursor` 编码 `(revision_at_start, sort_key, entry_ref)`；
@@ -592,6 +592,7 @@ NFSP 必须定死：**默认跟随（`sym_limit=40`），`follow_symlink:false` 
   客户端可选择接受轻微不一致或重新拉取。这条必须写死，否则超大目录 + 上传并发下前端会重复/漏项。
 - **排序在服务端做且必须稳定**（按 name 的字节序，规范化规则见 Arch_v2 §3.3.2）。
   Collection 的 `manual` 按显式 order + `entry_ref` 排序；同名成员合法，不能用 name 作为唯一游标键。
+- DFS 目录只列名字与目标 ID 时允许停在成员绑定。`want` 要求的属性再按需批取。若启用[容器分页方案](NamedObject_Container_Paging_v1.md)，`base_obj_id` 只在获准披露时表示已发布版本。它不能表示带未发布变更的 Live 视图。内部工作 Map 不得出现在该字段、Frozen 引用、提示或证明中。
 - Overlay 合并、View 查询展开、Collection target 批量补全都在服务端完成，客户端不得对每个 Entry
   再发一次 `stat`。DFS native entry 与 virtual binding 同名冲突时不得静默覆盖，必须在
   `conflicts[]` 中返回。启用通知时可另发 `container_changed` / `resync`。

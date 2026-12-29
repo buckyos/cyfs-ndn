@@ -399,6 +399,8 @@ did:bns:$content_name.$owner_name:comments:$comment_objid
 
 ### 基于算子的引用
 
+最简单的例子是 `R[inner_path]`。只要根 R 已固定，就能先传递内部成员的地址，等使用者要求成员 ID、对象或字节时再逐步求值。算子也可以接收这样的地址。计算配方与输出内容分别命名，详见[NamedObject 寻址与惰性求值模型](../NamedObject_Addressing_and_Lazy_Evaluation_v1.md)。
+
 已知两个数据 URL：
 
 ```text

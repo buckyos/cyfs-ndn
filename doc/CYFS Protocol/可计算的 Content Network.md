@@ -27,6 +27,8 @@
 
 ### 2.2 延迟寻址与惰性求值 (Lazy Evaluation)
 
+> [ObjRef 内核设计预研](../ObjRef_Kernel_Design_v1.md)提出把 `result_url` 表达为 `ref(thunk_id)[Output(slot)]`。下文调度流程和 `SameAs` 伪代码是早期示意。预研方案区分读取调用描述、查询已有结果和获准执行计算，普通对象缺失不触发调度。对有副作用或不可复现的调用，按实际运行记录引用结果。
+
 系统支持 `result_url = calc_obj(op, inputs)` 的声明式表达。计算不会在定义时发生，而是在用户发起 `read` 请求时，由调度器反向追溯计算图（DAG）。这极大减少了无效的中间结果存储，实现了存储空间的“按需物化”。
 
 ### 2.3 可迭代的流式算子 (Streaming & Seekable Operators)
